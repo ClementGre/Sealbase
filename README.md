@@ -123,7 +123,7 @@ development). See [.env.example](.env.example) for the full list; the essentials
 ```
 src/            Rust backend (main, config, error, state, crypto, models,
                 repository/, service/, api/)  — see doc/ARCHITECTURE.md
-migrations/     0001 (v0.2 schema) + 0002 (in-place upgrade to v0.3)
+migrations/     0001 (v0.2 schema) + 0002 (in-place upgrade to v0.3) + 0003 (v0.4, additive)
 client/         sealbase-client, the TypeScript client lib (npm workspace)
 example/vue/    Vue example app on top of the lib (npm workspace)
 doc/            SPEC.md (protocol) + ARCHITECTURE.md (implementation notes)

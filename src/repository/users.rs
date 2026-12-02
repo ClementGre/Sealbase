@@ -100,3 +100,47 @@ pub async fn delete(pool: &PgPool, user_id: Uuid) -> sqlx::Result<()> {
         .await?;
     Ok(())
 }
+
+pub async fn display_name(pool: &PgPool, user_id: Uuid) -> sqlx::Result<Option<String>> {
+    Ok(sqlx::query_scalar!("SELECT display_name FROM users WHERE id = $1", user_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
+
+pub async fn set_display_name(pool: &PgPool, user_id: Uuid, display_name: Option<&str>) -> sqlx::Result<()> {
+    sqlx::query!("UPDATE users SET display_name = $2 WHERE id = $1", user_id, display_name)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub struct UserSummary {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: Option<String>,
+}
+
+/// Usernames and display names of the given users, restricted to the caller
+/// and to people who share at least one app with them (any status: an invite
+/// counts, in either direction). Others are silently left out.
+pub async fn lookup_related(pool: &PgPool, caller: Uuid, ids: &[Uuid]) -> sqlx::Result<Vec<UserSummary>> {
+    sqlx::query_as!(
+        UserSummary,
+        r#"
+        SELECT u.id, u.username, u.display_name
+        FROM users u
+        WHERE u.id = ANY($2)
+          AND (u.id = $1 OR EXISTS (
+                SELECT 1 FROM apps_access mine
+                JOIN apps_access theirs ON theirs.app_id = mine.app_id
+                WHERE mine.user_id = $1 AND theirs.user_id = u.id
+          ))
+        ORDER BY u.username
+        "#,
+        caller,
+        ids,
+    )
+    .fetch_all(pool)
+    .await
+}

@@ -142,14 +142,23 @@ the user's cache (`clearCacheOnLogout: false` to keep it).
 
 ```js
 await app.share('bob', 'viewer')   // or 'editor' (default); owner only
+await app.share('bob', 'editor', { note: { name: 'Trip', from: 'Alice' } }) // sealed note (default: { name })
 await app.setRole(bobId, 'editor')
-await app.members()                // [{ userId, username, role, status, keyMismatch }]
+await app.members()                // [{ userId, username, displayName, role, status, keyMismatch }]
 await app.revoke(bobId)            // rotates the key, re-sealed to everyone else
 await app.removeMember(userId)     // cancel a pending invite (no key change)
 
-await client.pendingShares()
+await client.pendingShares()      // [{ appId, slug, role, createdAt, invitedBy: { username, displayName }, note }]
 const shared = await client.acceptShare(appId)
 shared.canWrite // false for viewers; the server rejects their writes
+```
+
+Display names (server v0.4+):
+
+```js
+await client.setDisplayName('Alice M.')       // null or '' clears it
+await client.me()                             // { userId, username, displayName }
+await client.lookupUsers([bobId, carolId])    // only people you share an app with
 ```
 
 Members' public keys are pinned when you share. `keyMismatch: true` means the

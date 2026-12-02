@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::api::bytes::B64;
 use crate::api::extractors::AuthUser;
+use crate::api::shares::UserSummary;
 use crate::error::AppResult;
 use crate::service::users as users_service;
 use crate::state::AppState;
@@ -16,18 +17,60 @@ use crate::state::AppState;
 pub struct MeResponse {
     pub user_id: Uuid,
     pub username: String,
+    pub display_name: Option<String>,
     pub public_key: B64,
     pub created_at: DateTime<Utc>,
 }
 
 pub async fn get_me(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<MeResponse>> {
     let user = users_service::get_me(state.pool(), auth.user_id).await?;
+    let display_name = users_service::display_name(state.pool(), auth.user_id).await?;
     Ok(Json(MeResponse {
         user_id: user.id,
         username: user.username,
+        display_name,
         public_key: user.public_key.into(),
         created_at: user.created_at,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateMeRequest {
+    /// `null` or blank clears it. At most 64 characters.
+    pub display_name: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct UpdateMeResponse {
+    pub display_name: Option<String>,
+}
+
+pub async fn update_me(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<UpdateMeRequest>,
+) -> AppResult<Json<UpdateMeResponse>> {
+    let display_name = users_service::set_display_name(state.pool(), auth.user_id, body.display_name.as_deref()).await?;
+    Ok(Json(UpdateMeResponse { display_name }))
+}
+
+#[derive(Deserialize)]
+pub struct LookupRequest {
+    pub user_ids: Vec<Uuid>,
+}
+
+pub async fn lookup(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<LookupRequest>,
+) -> AppResult<Json<Vec<UserSummary>>> {
+    let users = users_service::lookup(state.pool(), auth.user_id, &body.user_ids).await?;
+    Ok(Json(
+        users
+            .into_iter()
+            .map(|u| UserSummary { user_id: u.id, username: u.username, display_name: u.display_name })
+            .collect(),
+    ))
 }
 
 #[derive(Serialize)]

@@ -11,12 +11,13 @@ pub async fn create(
     wrapped_dek: &[u8],
     role: &str,
     status: &str,
+    invite_note: Option<&[u8]>,
 ) -> sqlx::Result<AppAccess> {
     sqlx::query_as!(
         AppAccess,
         r#"
-        INSERT INTO apps_access (app_id, user_id, wrapped_dek, role, status)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO apps_access (app_id, user_id, wrapped_dek, role, status, invite_note)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at
         "#,
         app_id,
@@ -24,6 +25,7 @@ pub async fn create(
         wrapped_dek,
         role,
         status,
+        invite_note,
     )
     .fetch_one(tx)
     .await
@@ -68,7 +70,7 @@ pub async fn list_members(pool: &PgPool, app_id: Uuid) -> sqlx::Result<Vec<Membe
     sqlx::query_as!(
         Member,
         r#"
-        SELECT aa.user_id, u.username, u.public_key, aa.role, aa.status, aa.last_edit_at, aa.created_at
+        SELECT aa.user_id, u.username, u.display_name, u.public_key, aa.role, aa.status, aa.last_edit_at, aa.created_at
         FROM apps_access aa
         JOIN users u ON u.id = aa.user_id
         WHERE aa.app_id = $1
@@ -106,6 +108,12 @@ pub struct PendingShare {
     pub slug: String,
     pub role: String,
     pub created_at: DateTime<Utc>,
+    /// The app's owner, who sent the invite.
+    pub owner_id: Uuid,
+    pub owner_username: String,
+    pub owner_display_name: Option<String>,
+    /// Sealed to the recipient by the owner's client; opaque here.
+    pub invite_note: Option<Vec<u8>>,
 }
 
 /// Caller's incoming pending shares. `wrapped_dek` is intentionally excluded
@@ -118,9 +126,12 @@ pub async fn list_pending_for_user(
     sqlx::query_as!(
         PendingShare,
         r#"
-        SELECT aa.app_id, a.slug, aa.role, aa.created_at
+        SELECT aa.app_id, a.slug, aa.role, aa.created_at,
+               a.owner_id, o.username AS owner_username, o.display_name AS owner_display_name,
+               aa.invite_note
         FROM apps_access aa
         JOIN apps a ON a.id = aa.app_id
+        JOIN users o ON o.id = a.owner_id
         WHERE aa.user_id = $1 AND aa.status = 'pending'
         ORDER BY aa.created_at
         "#,
@@ -138,7 +149,7 @@ pub async fn accept(
     sqlx::query_as!(
         AppAccess,
         r#"
-        UPDATE apps_access SET status = 'active'
+        UPDATE apps_access SET status = 'active', invite_note = NULL
         WHERE app_id = $1 AND user_id = $2 AND status = 'pending'
         RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at
         "#,

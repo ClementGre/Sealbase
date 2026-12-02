@@ -21,7 +21,7 @@ pub async fn create_app(
 ) -> AppResult<AppWithAccess> {
     let mut tx = pool.begin().await?;
     let app = apps::create(&mut *tx, app_id, owner_id, slug, encrypted_metadata).await?;
-    let access = apps_access::create(&mut tx, app.id, owner_id, wrapped_dek, role::OWNER, "active").await?;
+    let access = apps_access::create(&mut tx, app.id, owner_id, wrapped_dek, role::OWNER, "active", None).await?;
     tx.commit().await?;
 
     Ok(AppWithAccess {

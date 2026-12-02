@@ -58,7 +58,8 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/refresh", post(auth::refresh))
         .route("/auth/logout", post(auth::logout))
         .route("/auth/change-passphrase", post(auth::change_passphrase))
-        .route("/users/me", get(users::get_me).delete(users::delete_me))
+        .route("/users/me", get(users::get_me).patch(users::update_me).delete(users::delete_me))
+        .route("/users/lookup", post(users::lookup))
         .route("/users/{username}", get(users::get_by_username))
         .route(
             "/apps",

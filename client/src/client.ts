@@ -26,12 +26,33 @@ export interface SealbaseClientOptions {
   fetch?: typeof fetch
 }
 
+export interface UserSummary {
+  userId: string
+  username: string
+  /** Chosen by the user; `null` when unset (show the username). */
+  displayName: string | null
+}
+
 export interface PendingShare {
   appId: string
   slug: string
   role: Role
   createdAt: string
+  /** The app's owner. `null` on servers before v0.4. */
+  invitedBy: UserSummary | null
+  /**
+   * What the inviter's client sealed to you (by default `{ name }`, the app's
+   * name), or `null` if none or unreadable. A display hint only: it isn't
+   * authenticated.
+   */
+  note: Record<string, unknown> | null
 }
+
+const summary = (u: { user_id: string; username: string; display_name?: string | null }): UserSummary => ({
+  userId: u.user_id,
+  username: u.username,
+  displayName: u.display_name ?? null,
+})
 
 const DEFAULT_CACHE: Required<CacheOptions> = { enabled: true, retentionDays: 60, minSyncIntervalMs: 2000 }
 
@@ -137,7 +158,43 @@ export class SealbaseClient {
 
   async pendingShares(): Promise<PendingShare[]> {
     const rows = await this.api.pendingShares()
-    return rows.map((r) => ({ appId: r.app_id, slug: r.slug, role: r.role, createdAt: r.created_at }))
+    return rows.map((r) => ({
+      appId: r.app_id,
+      slug: r.slug,
+      role: r.role,
+      createdAt: r.created_at,
+      invitedBy: r.invited_by ? summary(r.invited_by) : null,
+      note: r.invite_note ? this.openNote(r.invite_note) : null,
+    }))
+  }
+
+  private openNote(b64: string): Record<string, unknown> | null {
+    try {
+      const { publicKey, privateKey } = this.session.getVault()
+      const value: unknown = JSON.parse(new TextDecoder().decode(crypto.openSealBox(publicKey, privateKey, crypto.b64decode(b64))))
+      return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+    } catch {
+      return null
+    }
+  }
+
+  /** The signed-in user, with their display name. */
+  async me(): Promise<UserSummary> {
+    return summary(await this.api.me())
+  }
+
+  /** Sets your display name (blank or `null` clears it); returns the stored value. */
+  async setDisplayName(displayName: string | null): Promise<string | null> {
+    return (await this.api.updateMe({ display_name: displayName })).display_name
+  }
+
+  /**
+   * Usernames and display names of other users. Only yourself and people you
+   * share an app with (or have an invite with) are returned; others are left out.
+   */
+  async lookupUsers(userIds: string[]): Promise<UserSummary[]> {
+    if (userIds.length === 0) return []
+    return (await this.api.lookupUsers([...new Set(userIds)])).map(summary)
   }
 
   /** Accepts an invite and returns the now-accessible app. */

@@ -92,6 +92,7 @@ pub struct Tombstone {
 pub struct Member {
     pub user_id: Uuid,
     pub username: String,
+    pub display_name: Option<String>,
     pub public_key: Vec<u8>,
     pub role: String,
     pub status: String,

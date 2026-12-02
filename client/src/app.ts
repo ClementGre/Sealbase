@@ -57,6 +57,8 @@ export interface ListQuery {
 export interface Member {
   userId: string
   username: string
+  /** Chosen by the member; `null` when unset (show the username). */
+  displayName: string | null
   role: Role
   status: Status
   lastEditAt: string | null
@@ -655,6 +657,7 @@ export class AppHandle {
     return rows.map((m) => ({
       userId: m.user_id,
       username: m.username,
+      displayName: m.display_name ?? null,
       role: m.role,
       status: m.status,
       lastEditAt: m.last_edit_at,
@@ -665,15 +668,24 @@ export class AppHandle {
   /**
    * Invites a user (owner only). Their public key is pinned in the app
    * metadata so later rotations seal to the key seen today.
+   *
+   * `note` is sealed to the recipient and readable before they accept
+   * (`PendingShare.note`), so they can see what they're invited to. By default
+   * it carries the app's `name` metadata, if any; pass `null` to send none.
+   * It is a display hint only: a sealed box doesn't prove who wrote it.
    */
-  async share(username: string, role: 'editor' | 'viewer' = 'editor'): Promise<void> {
+  async share(username: string, role: 'editor' | 'viewer' = 'editor', options: { note?: Record<string, unknown> | null } = {}): Promise<void> {
     const user = await this.ctx.api.userByName(username)
-    const wrapped = crypto.sealBox(crypto.b64decode(user.public_key), this.dek)
+    const recipientKey = crypto.b64decode(user.public_key)
+    const wrapped = crypto.sealBox(recipientKey, this.dek)
+    const name = this.metadata.name
+    const note = options.note === undefined ? (typeof name === 'string' ? { name } : null) : options.note
+    const sealedNote = note ? crypto.b64encode(crypto.sealBox(recipientKey, new TextEncoder().encode(JSON.stringify(note)))) : undefined
     await this.mutateRaw((raw) => ({
       ...raw,
       _directory: { ...(raw._directory ?? {}), [user.user_id]: { username, publicKeyB64: user.public_key } },
     }))
-    await this.ctx.api.share(this.id, { recipient_user_id: user.user_id, wrapped_dek: crypto.b64encode(wrapped), role })
+    await this.ctx.api.share(this.id, { recipient_user_id: user.user_id, wrapped_dek: crypto.b64encode(wrapped), role, invite_note: sealedNote })
   }
 
   /** Switches a member between editor and read-only viewer (owner only). */

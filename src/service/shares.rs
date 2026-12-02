@@ -29,7 +29,11 @@ pub async fn create_share(
     recipient_user_id: Uuid,
     wrapped_dek: &[u8],
     share_role: &str,
+    invite_note: Option<&[u8]>,
 ) -> AppResult<AppAccess> {
+    if invite_note.is_some_and(|n| n.len() > 4096) {
+        return Err(AppError::BadRequest("invite_note must be at most 4096 bytes".into()));
+    }
     check_grantable(share_role)?;
     require_owner(pool, app_id, owner_id).await?;
     if users::find_by_id(pool, recipient_user_id).await?.is_none() {
@@ -43,7 +47,7 @@ pub async fn create_share(
     }
 
     let mut tx = pool.begin().await?;
-    let access = apps_access::create(&mut tx, app_id, recipient_user_id, wrapped_dek, share_role, "pending").await?;
+    let access = apps_access::create(&mut tx, app_id, recipient_user_id, wrapped_dek, share_role, "pending", invite_note).await?;
     audit::log(&mut *tx, Some(owner_id), "share", Some(app_id), Some(recipient_user_id)).await?;
     tx.commit().await?;
     Ok(access)

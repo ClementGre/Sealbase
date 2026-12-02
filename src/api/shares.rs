@@ -19,6 +19,10 @@ pub struct CreateShareRequest {
     pub wrapped_dek: B64,
     /// 'editor' (read + write) or 'viewer' (read-only, enforced server-side).
     pub role: String,
+    /// Optional blob sealed to the recipient (e.g. the app's name), readable
+    /// before accepting. Opaque to the server, at most 4 KiB.
+    #[serde(default)]
+    pub invite_note: Option<B64>,
 }
 
 #[derive(Serialize)]
@@ -59,6 +63,7 @@ pub async fn create(
         body.recipient_user_id,
         &body.wrapped_dek.0,
         &body.role,
+        body.invite_note.as_ref().map(|n| n.0.as_slice()),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(access.into())))
@@ -68,6 +73,7 @@ pub async fn create(
 pub struct MemberResponse {
     pub user_id: Uuid,
     pub username: String,
+    pub display_name: Option<String>,
     pub public_key: B64,
     pub role: String,
     pub status: String,
@@ -80,6 +86,7 @@ impl From<Member> for MemberResponse {
         MemberResponse {
             user_id: m.user_id,
             username: m.username,
+            display_name: m.display_name,
             public_key: m.public_key.into(),
             role: m.role,
             status: m.status,
@@ -119,6 +126,17 @@ pub struct PendingShareResponse {
     pub slug: String,
     pub role: String,
     pub created_at: DateTime<Utc>,
+    /// The app's owner, who sent the invite.
+    pub invited_by: UserSummary,
+    pub invite_note: Option<B64>,
+}
+
+/// Public identity of another user, as shown to people they share apps with.
+#[derive(Serialize)]
+pub struct UserSummary {
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: Option<String>,
 }
 
 impl From<PendingShare> for PendingShareResponse {
@@ -128,6 +146,12 @@ impl From<PendingShare> for PendingShareResponse {
             slug: p.slug,
             role: p.role,
             created_at: p.created_at,
+            invited_by: UserSummary {
+                user_id: p.owner_id,
+                username: p.owner_username,
+                display_name: p.owner_display_name,
+            },
+            invite_note: p.invite_note.map(Into::into),
         }
     }
 }

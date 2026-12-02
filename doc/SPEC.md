@@ -1,4 +1,4 @@
-# Sealbase — Spec v0.3
+# Sealbase — Spec v0.4
 
 A self-hostable Rust backend providing authentication, app data storage, sharing
 and zero-knowledge encryption for any frontend that wants secure, shareable,
@@ -8,6 +8,10 @@ v0.3 adds: blind type tags, optimistic concurrency (row and
 metadata versions), key epochs, atomic batches, idempotent creates, read-only
 members, staged rotation and incremental sync. Migration `0002` upgrades a v0.2
 database in place; see §10.
+
+v0.4 adds (migration `0003`, additive): an optional user **display name**, the
+**inviter** on pending invites, a sealed **invite note** readable before accepting,
+and `POST /users/lookup` to resolve co-members' names.
 
 ## 1. Design principles
 
@@ -181,8 +185,10 @@ Revocation is **forward-only**: a revoked user may already have copied plaintext
 
 ## 4. Database schema
 
-`migrations/0001_init.sql` (v0.2) + `migrations/0002_sealbase_v03.sql`. Resulting
-shape of the app tables (`users`, `sessions`, `audit_log` are unchanged):
+`migrations/0001_init.sql` (v0.2) + `migrations/0002_sealbase_v03.sql` +
+`migrations/0003_display_names_invite_notes.sql` (v0.4: `users.display_name TEXT NULL`,
+1–64 chars, and `apps_access.invite_note`). Resulting shape of the app tables
+(`sessions`, `audit_log` are unchanged):
 
 ```sql
 CREATE TABLE apps (
@@ -269,8 +275,12 @@ Auth  (unchanged from v0.2)
   POST   /auth/logout                { refresh_token }
   POST   /auth/change-passphrase     { current_auth_key, new_auth_key, new_kdf_salt, new_wrapped_umk }
 
-Users  (unchanged)
-  GET    /users/me                   -> { user_id, username, public_key, created_at }
+Users
+  GET    /users/me                   -> { user_id, username, display_name, public_key, created_at }
+  PATCH  /users/me                   { display_name: string|null } -> { display_name }   (trimmed; blank clears; ≤ 64 chars)
+  POST   /users/lookup               { user_ids: [≤ 500] } -> [{ user_id, username, display_name }]
+                                       only the caller and users sharing an app with them
+                                       (any status); others are silently left out
   GET    /users/:username            -> { user_id, public_key, kdf_salt, kdf_params }   (unauthenticated)
   DELETE /users/me                   { current_auth_key }
 
@@ -317,14 +327,21 @@ App data
      Single-row shorthands for the batch; a missing row is 404.
 
 Sharing
-  POST   /apps/:id/shares            { recipient_user_id, wrapped_dek, role: "editor"|"viewer" } -> pending row
+  POST   /apps/:id/shares            { recipient_user_id, wrapped_dek, role: "editor"|"viewer",
+                                       invite_note?: sealed_box(recipient pubkey, JSON) ≤ 4 KiB } -> pending row
   GET    /apps/:id/shares            owner: [{ user_id, username, public_key, role, status, last_edit_at, created_at }]
   PATCH  /apps/:id/shares/:user_id   { role: "editor"|"viewer" }   owner only
   DELETE /apps/:id/shares/:user_id   owner removes a row (no key change: use rotation to revoke)
-  GET    /shares/pending             caller's invites (no wrapped_dek)
+  GET    /shares/pending             caller's invites (no wrapped_dek): [{ app_id, slug, role, created_at,
+                                       invited_by: { user_id, username, display_name }, invite_note }]
   POST   /apps/:id/shares/accept     -> { wrapped_dek }
   POST   /apps/:id/shares/decline
 ```
+
+**Invite notes.** The owner's client may seal a small JSON note to the recipient
+(by default `{ name }`, the app's name), so the invite can say what it is for. The
+server stores it opaquely and clears it on accept. A sealed box is anonymous, so the
+note is a display hint, not proof of authorship; `invited_by` is server-asserted.
 
 **Status semantics.** A `pending` member cannot read or write data or metadata and is
 not listed in `GET /apps`.

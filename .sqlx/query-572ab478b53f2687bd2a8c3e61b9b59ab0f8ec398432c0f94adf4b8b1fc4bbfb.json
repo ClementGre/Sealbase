@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE apps_access SET status = 'active'\n        WHERE app_id = $1 AND user_id = $2 AND status = 'pending'\n        RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at\n        ",
+  "query": "\n        INSERT INTO apps_access (app_id, user_id, wrapped_dek, role, status, invite_note)\n        VALUES ($1, $2, $3, $4, $5, $6)\n        RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -84,7 +84,11 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Text",
+        "Bytea"
       ]
     },
     "nullable": [
@@ -97,5 +101,5 @@
       false
     ]
   },
-  "hash": "9d9ad31f1f6162bb624f326c9d354448033b32991ffed7248b877020272852ff"
+  "hash": "572ab478b53f2687bd2a8c3e61b9b59ab0f8ec398432c0f94adf4b8b1fc4bbfb"
 }

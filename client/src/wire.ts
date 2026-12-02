@@ -89,6 +89,7 @@ export interface WireDeletedPage {
 export interface WireMember {
   user_id: string
   username: string
+  display_name: string | null
   public_key: string
   role: Role
   status: Status
@@ -96,11 +97,20 @@ export interface WireMember {
   created_at: string
 }
 
+export interface WireUserSummary {
+  user_id: string
+  username: string
+  display_name: string | null
+}
+
 export interface WirePendingShare {
   app_id: string
   slug: string
   role: Role
   created_at: string
+  /** Absent on servers before v0.4. */
+  invited_by?: WireUserSummary
+  invite_note?: string | null
 }
 
 export interface WireLogin {
@@ -156,7 +166,13 @@ export class Api {
     return this.http.post<void>('/auth/change-passphrase', body)
   }
   me() {
-    return this.http.get<{ user_id: string; username: string; public_key: string; created_at: string }>('/users/me')
+    return this.http.get<{ user_id: string; username: string; display_name?: string | null; public_key: string; created_at: string }>('/users/me')
+  }
+  updateMe(body: { display_name: string | null }) {
+    return this.http.patch<{ display_name: string | null }>('/users/me', body)
+  }
+  lookupUsers(userIds: string[]) {
+    return this.http.post<WireUserSummary[]>('/users/lookup', { user_ids: userIds })
   }
   userByName(username: string) {
     return this.http.get<WirePublicUser>(`/users/${encodeURIComponent(username)}`, { auth: false })
@@ -227,7 +243,7 @@ export class Api {
   listMembers(appId: string) {
     return this.http.get<WireMember[]>(`/apps/${appId}/shares`)
   }
-  share(appId: string, body: { recipient_user_id: string; wrapped_dek: string; role: 'editor' | 'viewer' }) {
+  share(appId: string, body: { recipient_user_id: string; wrapped_dek: string; role: 'editor' | 'viewer'; invite_note?: string }) {
     return this.http.post<unknown>(`/apps/${appId}/shares`, body)
   }
   setRole(appId: string, userId: string, role: 'editor' | 'viewer') {

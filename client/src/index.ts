@@ -1,4 +1,4 @@
-export { createClient, SealbaseClient, type SealbaseClientOptions, type PendingShare } from './client.js'
+export { createClient, SealbaseClient, type SealbaseClientOptions, type PendingShare, type UserSummary } from './client.js'
 export {
   AppHandle,
   type Entry,

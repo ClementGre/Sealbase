@@ -343,6 +343,41 @@ await step('ids are deterministic across rotations', async () => {
   assert.equal(skipped.length, 1)
 })
 
+await step('display names: set, clear, shown to co-members only', async () => {
+  assert.equal(await carol.c.setDisplayName('  Carol C.  '), 'Carol C.')
+  assert.equal((await carol.c.me()).displayName, 'Carol C.')
+  const seen = await dave.c.lookupUsers([carol.id, dave.id])
+  assert.deepEqual(seen.map((u) => [u.username, u.displayName]).sort(), [[carol.username, 'Carol C.'], [dave.username, null]].sort())
+  const stranger = await user('stranger')
+  assert.deepEqual(await stranger.c.lookupUsers([carol.id]), [])
+  const members = await app.members()
+  assert.equal(members.find((m) => m.userId === carol.id).displayName, 'Carol C.')
+  await expectStatus(carol.c.setDisplayName('x'.repeat(65)), 400)
+  assert.equal(await carol.c.setDisplayName(''), null)
+  assert.equal((await carol.c.me()).displayName, null)
+  await carol.c.setDisplayName('Carol C.')
+})
+
+await step('pending invites show the inviter and a sealed note', async () => {
+  const other = await carol.c.createApp('demo', { name: 'Trip' })
+  const gina = await user('gina')
+  await other.share(gina.username, 'viewer')
+  let [p] = await gina.c.pendingShares()
+  assert.equal(p.invitedBy.username, carol.username)
+  assert.equal(p.invitedBy.displayName, 'Carol C.')
+  assert.deepEqual(p.note, { name: 'Trip' })
+  // Server only stores ciphertext.
+  const raw = await gina.c.api.pendingShares()
+  assert.ok(!raw[0].invite_note.includes('Trip'))
+  await other.removeMember(gina.id)
+  await other.share(gina.username, 'viewer', { note: null })
+  ;[p] = await gina.c.pendingShares()
+  assert.equal(p.note, null)
+  await gina.c.acceptShare(other.id)
+  assert.deepEqual(await gina.c.pendingShares(), [])
+  await other.deleteApp()
+})
+
 await step('leave and delete', async () => {
   await fApp_leave()
   await app.deleteApp()
