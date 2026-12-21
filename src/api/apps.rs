@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::api::bytes::B64;
 use crate::api::extractors::AuthUser;
 use crate::error::AppResult;
-use crate::models::AppWithAccess;
+use crate::models::{AppWithAccess, wrap};
+use crate::repository::apps_access::Reseal;
 use crate::repository::rotations::StagedRow;
 use crate::service::apps as apps_service;
 use crate::state::AppState;
@@ -23,6 +24,7 @@ pub struct AppResponse {
     pub role: String,
     pub status: String,
     pub wrapped_dek: B64,
+    pub wrap_version: i16,
     pub last_edit_at: Option<DateTime<Utc>>,
 }
 
@@ -37,6 +39,7 @@ impl From<AppWithAccess> for AppResponse {
             role: a.role,
             status: a.status,
             wrapped_dek: a.wrapped_dek.into(),
+            wrap_version: a.wrap_version,
             last_edit_at: a.last_edit_at,
         }
     }
@@ -62,6 +65,9 @@ pub struct CreateAppRequest {
     pub slug: String,
     pub encrypted_metadata: B64,
     pub wrapped_dek: B64,
+    /// 1 = X25519 sealed box, 2 = hybrid post-quantum (SPEC.md §2.3).
+    #[serde(default = "wrap::legacy")]
+    pub wrap_version: i16,
 }
 
 pub async fn create(
@@ -76,6 +82,7 @@ pub async fn create(
         &body.slug,
         &body.encrypted_metadata.0,
         &body.wrapped_dek.0,
+        body.wrap_version,
     )
     .await?;
     Ok((StatusCode::CREATED, Json(app.into())))
@@ -202,6 +209,12 @@ pub async fn stage_rotation(
 pub struct AccessItem {
     pub user_id: Uuid,
     pub wrapped_dek: B64,
+    /// 1 = X25519 sealed box, 2 = hybrid post-quantum (SPEC.md §2.3).
+    #[serde(default = "wrap::legacy")]
+    pub wrap_version: i16,
+    /// Replaces a pending member's invite note.
+    #[serde(default)]
+    pub invite_note: Option<B64>,
 }
 
 #[derive(Deserialize)]
@@ -225,7 +238,16 @@ pub async fn commit_rotation(
     Path((app_id, rotation_id)): Path<(Uuid, Uuid)>,
     Json(body): Json<CommitRequest>,
 ) -> AppResult<Json<CommitResponse>> {
-    let access = body.access.into_iter().map(|a| (a.user_id, a.wrapped_dek.0)).collect();
+    let access = body
+        .access
+        .into_iter()
+        .map(|a| Reseal {
+            user_id: a.user_id,
+            wrapped_dek: a.wrapped_dek.0,
+            wrap_version: a.wrap_version,
+            invite_note: a.invite_note.map(|n| n.0),
+        })
+        .collect();
     let r = apps_service::commit_rotation(
         state.pool(),
         app_id,

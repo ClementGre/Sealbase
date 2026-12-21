@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::api::bytes::B64;
 use crate::api::extractors::AuthUser;
 use crate::error::AppResult;
-use crate::models::{AppAccess, Member};
+use crate::models::{AppAccess, Member, wrap};
 use crate::repository::apps_access::PendingShare;
 use crate::service::shares as shares_service;
 use crate::state::AppState;
@@ -17,10 +17,13 @@ use crate::state::AppState;
 pub struct CreateShareRequest {
     pub recipient_user_id: Uuid,
     pub wrapped_dek: B64,
+    /// 1 = X25519 sealed box, 2 = hybrid post-quantum (SPEC.md §2.3).
+    #[serde(default = "wrap::legacy")]
+    pub wrap_version: i16,
     /// 'editor' (read + write) or 'viewer' (read-only, enforced server-side).
     pub role: String,
     /// Optional blob sealed to the recipient (e.g. the app's name), readable
-    /// before accepting. Opaque to the server, at most 4 KiB.
+    /// before accepting. Opaque to the server, at most 8 KiB.
     #[serde(default)]
     pub invite_note: Option<B64>,
 }
@@ -32,6 +35,7 @@ pub struct ShareResponse {
     pub role: String,
     pub status: String,
     pub wrapped_dek: B64,
+    pub wrap_version: i16,
     pub last_edit_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -44,6 +48,7 @@ impl From<AppAccess> for ShareResponse {
             role: a.role,
             status: a.status,
             wrapped_dek: a.wrapped_dek.into(),
+            wrap_version: a.wrap_version,
             last_edit_at: a.last_edit_at,
             created_at: a.created_at,
         }
@@ -62,6 +67,7 @@ pub async fn create(
         auth.user_id,
         body.recipient_user_id,
         &body.wrapped_dek.0,
+        body.wrap_version,
         &body.role,
         body.invite_note.as_ref().map(|n| n.0.as_slice()),
     )
@@ -75,6 +81,8 @@ pub struct MemberResponse {
     pub username: String,
     pub display_name: Option<String>,
     pub public_key: B64,
+    pub kem_public_key: Option<B64>,
+    pub wrap_version: i16,
     pub role: String,
     pub status: String,
     pub last_edit_at: Option<DateTime<Utc>>,
@@ -88,6 +96,8 @@ impl From<Member> for MemberResponse {
             username: m.username,
             display_name: m.display_name,
             public_key: m.public_key.into(),
+            kem_public_key: m.kem_public_key.map(Into::into),
+            wrap_version: m.wrap_version,
             role: m.role,
             status: m.status,
             last_edit_at: m.last_edit_at,
@@ -129,6 +139,8 @@ pub struct PendingShareResponse {
     /// The app's owner, who sent the invite.
     pub invited_by: UserSummary,
     pub invite_note: Option<B64>,
+    /// How `invite_note` is sealed.
+    pub wrap_version: i16,
 }
 
 /// Public identity of another user, as shown to people they share apps with.
@@ -152,6 +164,7 @@ impl From<PendingShare> for PendingShareResponse {
                 display_name: p.owner_display_name,
             },
             invite_note: p.invite_note.map(Into::into),
+            wrap_version: p.wrap_version,
         }
     }
 }
@@ -167,6 +180,7 @@ pub async fn list_pending(
 #[derive(Serialize)]
 pub struct AcceptResponse {
     pub wrapped_dek: B64,
+    pub wrap_version: i16,
 }
 
 pub async fn accept(
@@ -177,6 +191,7 @@ pub async fn accept(
     let access = shares_service::accept(state.pool(), app_id, auth.user_id).await?;
     Ok(Json(AcceptResponse {
         wrapped_dek: access.wrapped_dek.into(),
+        wrap_version: access.wrap_version,
     }))
 }
 

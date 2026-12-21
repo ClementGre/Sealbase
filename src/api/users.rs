@@ -54,6 +54,35 @@ pub async fn update_me(
     Ok(Json(UpdateMeResponse { display_name }))
 }
 
+#[derive(Serialize)]
+pub struct KemKeyResponse {
+    pub kem_public_key: Option<B64>,
+    pub wrapped_kem_privkey: Option<B64>,
+}
+
+pub async fn get_kem_key(State(state): State<AppState>, auth: AuthUser) -> AppResult<Json<KemKeyResponse>> {
+    let user = users_service::get_me(state.pool(), auth.user_id).await?;
+    Ok(Json(KemKeyResponse {
+        kem_public_key: user.kem_public_key.map(Into::into),
+        wrapped_kem_privkey: user.wrapped_kem_privkey.map(Into::into),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SetKemKeyRequest {
+    pub kem_public_key: B64,
+    pub wrapped_kem_privkey: B64,
+}
+
+pub async fn set_kem_key(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(body): Json<SetKemKeyRequest>,
+) -> AppResult<StatusCode> {
+    users_service::set_kem_key(state.pool(), auth.user_id, &body.kem_public_key.0, &body.wrapped_kem_privkey.0).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 pub struct LookupRequest {
     pub user_ids: Vec<Uuid>,
@@ -77,6 +106,7 @@ pub async fn lookup(
 pub struct PublicUserResponse {
     pub user_id: Uuid,
     pub public_key: B64,
+    pub kem_public_key: Option<B64>,
     pub kdf_salt: B64,
     pub kdf_params: Value,
 }
@@ -89,6 +119,7 @@ pub async fn get_by_username(
     Ok(Json(PublicUserResponse {
         user_id: user.id,
         public_key: user.public_key.into(),
+        kem_public_key: user.kem_public_key.map(Into::into),
         kdf_salt: user.kdf_salt.into(),
         kdf_params: user.kdf_params,
     }))

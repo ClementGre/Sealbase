@@ -1,4 +1,4 @@
-# Sealbase — Spec v0.4
+# Sealbase — Spec v0.5
 
 A self-hostable Rust backend providing authentication, app data storage, sharing
 and zero-knowledge encryption for any frontend that wants secure, shareable,
@@ -13,6 +13,10 @@ v0.4 adds (migration `0003`, additive): an optional user **display name**, the
 **inviter** on pending invites, a sealed **invite note** readable before accepting,
 and `POST /users/lookup` to resolve co-members' names.
 
+v0.5 adds (migration `0004`, additive): **post-quantum key wrapping**. DEKs are
+sealed with a hybrid of X25519 and X-Wing (ML-KEM-768 + X25519); see §2.3 and, for
+upgrading existing apps, §11.
+
 ## 1. Design principles
 
 - **Zero-knowledge (for content)**: the server never sees a passphrase, a KEK, a
@@ -22,8 +26,8 @@ and `POST /users/lookup` to resolve co-members' names.
   encrypted data for that user (same model as Bitwarden's default). Frontends must
   communicate this clearly to end users.
 - **One wrapping mechanism, not two**: every app's DEK is sealed individually to
-  each user who has access (owner included) via that user's own X25519 public
-  key. Ownership and sharing are the same mechanism — a row in `apps_access` with a
+  each user who has access (owner included) via that user's own public
+  keys (§2.3). Ownership and sharing are the same mechanism — a row in `apps_access` with a
   sealed copy of the DEK.
 - **Client does all crypto.** The server is ciphertext-blind and orchestration-only.
   The client also generates all resource UUIDs (`apps.id`, `apps_data.id`) so it can
@@ -35,9 +39,9 @@ Confidentiality of **content** (app metadata, app data, and since v0.3 the data
 `type`) does not depend on trusting the server. Everything else does. A malicious or
 compromised server can:
 
-- Substitute its own X25519 public key in `GET /users/:username` and MITM a share
+- Substitute its own public keys in `GET /users/:username` and MITM a share
   (sealed boxes provide no sender authentication). Mitigation: clients pin each
-  member's public key in the app metadata when sharing and refuse to rotate to a key
+  member's public keys in the app metadata when sharing and refuse to rotate to a key
   that changed (§3.1).
 - Fabricate pending shares — membership rows are server-asserted.
 - Serve stale ciphertext, drop writes, or lie about membership and roles.
@@ -59,7 +63,8 @@ operator and the users trust each other.
 |---|---|
 | Passphrase stretching (client-side) | Argon2id (per-user random salt, **fixed framework cost params**, §7) |
 | Symmetric encryption (data, metadata, UMK, privkey) | XChaCha20-Poly1305 (24-byte random nonce) with AAD binding |
-| Asymmetric key wrapping (DEK → user) | X25519 sealed boxes (libsodium `crypto_box_seal`) |
+| Asymmetric key wrapping (DEK → user), wrap version 2 | X-Wing (`crypto_kem_xwing`: ML-KEM-768 + X25519) + XChaCha20-Poly1305, around an X25519 sealed box (§2.3) |
+| Same, wrap version 1 (legacy, **not post-quantum**) | X25519 sealed boxes (libsodium `crypto_box_seal`) |
 | Blind type tags, deterministic ids | BLAKE2b (`crypto_generichash`) keyed with subkeys of the per-app secret (`crypto_kdf_derive_from_key`, context `"sealbase"`) |
 | Login verifier hashing (server-side) | Argon2id over the client-supplied `auth_key`, per-user server-side salt |
 
@@ -79,6 +84,9 @@ Parts are joined with `:` (UUIDs, tags and legacy types never contain one).
 | `apps_data.encrypted_json`, format 2 | `app_id:data_id:v2:tag` |
 | `users.wrapped_umk` | `username:umk` |
 | `users.wrapped_privkey` | `username:privkey` |
+| `users.wrapped_kem_privkey` | `username:kem-privkey` |
+| `apps_access.wrapped_dek`, wrap version 2 | `app_id:user_id:dek:v2` |
+| `apps_access.invite_note`, wrap version 2 | `app_id:user_id:note:v2` |
 
 The user blobs bind the **username**, not `user_id`: the id is only assigned once
 `/auth/register` returns, after these blobs must already exist. Usernames are
@@ -101,6 +109,48 @@ DEK rotations. Two subkeys derive from it: `type_key` (id 1) and `id_key` (id 2)
 
 Format 1 rows (written before v0.3) keep a plaintext `type` until migrated (§10).
 
+### 2.3 Key wrapping (wrap versions)
+
+`apps_access.wrap_version` says how the row's `wrapped_dek` and `invite_note` are
+sealed to the user.
+
+**Version 1** is a plain X25519 sealed box. Anyone holding a copy of the database who
+can break X25519 derives the private key from the stored public key and unwraps every
+DEK, without a passphrase. It is only kept to read data written before v0.5 and to
+reach users who have no X-Wing key yet.
+
+**Version 2** is hybrid:
+
+```
+inner          = crypto_box_seal(x25519_pk, message)
+(kem_ct, ss)   = XWing.Encapsulate(kem_pk)              1120 B, 32 B
+wrapped        = kem_ct || nonce (24 B) || XChaCha20-Poly1305(ss, inner, AAD per §2.1)
+```
+
+- `ss` encrypts exactly one message, so it is used directly as the AEAD key.
+- X-Wing stays secure while either ML-KEM-768 or X25519 holds.
+- The inner box is there for the *upgrade*: a user's X-Wing key arrives later than the
+  X25519 key others may have pinned. If a malicious server substitutes the new key, it
+  still faces the inner box, so version 2 is never weaker than version 1. The X25519
+  key pair is therefore kept.
+- The AAD ties a wrap to its app, user and purpose.
+
+**X-Wing key pair.** One per user: a 1216-byte public key stored in plaintext, and a
+32-byte private key (a seed) stored as `Enc(UMK, privkey)`. Clients create it at
+registration or, for older accounts, at the next login or unlock. The server accepts it
+**once** (`kem_key_exists` afterwards). Clients recompute the public key from the
+decrypted seed and refuse a mismatch, so the server cannot misreport a user's own key.
+
+**No downgrade.** The metadata key `_wrap: 2` marks an app whose *current* DEK has only
+ever been sealed with version 2. Clients then refuse to seal it with version 1: sharing
+with a user who has no X-Wing key fails until they sign in with a v0.5 client. The
+server refuses a rotation that would take a member from version 2 back to 1
+(`wrap_downgrade`).
+
+Everything else (XChaCha20-Poly1305 with 256-bit keys, BLAKE2b, Argon2id, HS256,
+SHA-256) is symmetric and not affected by Shor's algorithm. Transport is the
+deployment's responsibility: the TLS proxy should negotiate `X25519MLKEM768`.
+
 ## 3. Key hierarchy
 
 ```
@@ -117,7 +167,8 @@ passphrase
          │ unwraps
          ▼
    X25519 private key ── stored as wrapped_privkey = Enc(UMK, privkey)
-                          (public key stored in plaintext)
+   X-Wing private key ── stored as wrapped_kem_privkey = Enc(UMK, seed)
+                          (public keys stored in plaintext)
 ```
 
 **Login verifier.** The client sends `auth_key`, never `auth_hash`; the server applies
@@ -128,9 +179,9 @@ Per app:
 
 ```
 DEK (random 32B, generated client-side at app creation; replaced on rotation)
-   ├─► sealed_box(owner_pubkey, DEK)    → apps_access row, role='owner'
-   ├─► sealed_box(memberA_pubkey, DEK)  → apps_access row, role='editor'
-   └─► sealed_box(memberB_pubkey, DEK)  → apps_access row, role='viewer'
+   ├─► seal(owner_pubkeys, DEK)    → apps_access row, role='owner'
+   ├─► seal(memberA_pubkeys, DEK)  → apps_access row, role='editor'
+   └─► seal(memberB_pubkeys, DEK)  → apps_access row, role='viewer'      (§2.3)
 
 DEK encrypts: apps.encrypted_metadata + every apps_data.encrypted_json
 metadata._secret (inside the metadata) keys the blind tags and deterministic ids
@@ -144,8 +195,10 @@ change. Requires proof of the current passphrase; revokes all other sessions.
 
 **Sharing** (owner-only): the owner seals the raw DEK to the recipient's public key
 and submits it as a `pending` row with a role. On accept the row turns `active`.
-Clients pin the recipient's public key in the app metadata (`_directory`) at share
-time.
+Clients pin the recipient's public keys in the app metadata (`_directory`) at share
+time. Owners and editors also pin their own X-Wing key there when they open an app;
+the server cannot forge that entry without the DEK. An X-Wing key nobody pinned yet is
+pinned on first use, by the rotation that first seals to it.
 
 > **Pending is a cryptographic grant, not a social one.** The sealed DEK in a
 > pending row is decryptable by the recipient the moment it exists. The server only
@@ -166,7 +219,8 @@ Revocation and any "the DEK might be exposed" event rotate the DEK in place, kee
 3. `POST /apps/:id/rotations/:rid/commit` with the metadata re-encrypted under the
    new DEK, the `expected_metadata_version`, and the new DEK sealed to every member
    who keeps access (pending invitees included, to their **pinned** keys; clients
-   refuse if the server reports a different key than the pinned one).
+   refuse if the server reports a different key than the pinned one). Each member's
+   `wrap_version` is 2 if they have an X-Wing key, else 1.
 
 The commit runs in **one transaction** holding the app row `FOR UPDATE` (every data
 or metadata write takes it `FOR SHARE`, so nothing interleaves). It verifies that
@@ -187,7 +241,10 @@ Revocation is **forward-only**: a revoked user may already have copied plaintext
 
 `migrations/0001_init.sql` (v0.2) + `migrations/0002_sealbase_v03.sql` +
 `migrations/0003_display_names_invite_notes.sql` (v0.4: `users.display_name TEXT NULL`,
-1–64 chars, and `apps_access.invite_note`). Resulting shape of the app tables
+1–64 chars, and `apps_access.invite_note`) +
+`migrations/0004_post_quantum_wraps.sql` (v0.5: `users.kem_public_key` and
+`users.wrapped_kem_privkey`, both NULL until the user has an X-Wing key, and
+`apps_access.wrap_version`). Resulting shape of the app tables
 (`sessions`, `audit_log` are unchanged):
 
 ```sql
@@ -204,7 +261,8 @@ CREATE TABLE apps (
 CREATE TABLE apps_access (
     app_id        UUID NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
     user_id       UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    wrapped_dek   BYTEA NOT NULL,                         -- sealed_box(user's pubkey, DEK)
+    wrapped_dek   BYTEA NOT NULL,                         -- DEK sealed to the user (§2.3)
+    wrap_version  SMALLINT NOT NULL DEFAULT 1,            -- 1 X25519, 2 hybrid (CHECK 1|2)
     role          TEXT NOT NULL DEFAULT 'editor' CHECK (role IN ('owner','editor','viewer')),
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('pending','active')),
     last_edit_at  TIMESTAMPTZ,
@@ -250,7 +308,9 @@ Notes:
   movable on update, not part of any AAD. `edited_at` is always server time, also on
   create, so a backdated row still appears in an `edited_from` sync.
 - **Reserved metadata keys** start with `_`: `_secret` (§2.2), `_directory` (pinned
-  `{user_id: {username, publicKeyB64}}`), `_format` (`2` once no format 1 rows remain).
+  `{user_id: {username, publicKeyB64, kemPublicKeyB64?}}`), `_format` (`2` once no
+  format 1 rows remain), `_wrap` (`2` once the current DEK is only sealed with wrap
+  version 2, §2.3).
 
 ## 5. Endpoints
 
@@ -264,13 +324,17 @@ All authenticated endpoints take `Authorization: Bearer <access_token>`. Errors 
 | `duplicate_id` | create with an id that exists (`details.ids`) | — or use `on_conflict: "skip"` |
 | `rotation_incomplete` | rows changed during staging (`details.missing`, `details.stale`) | re-stage, commit again |
 | `stale_rotation` | another rotation committed first | start over |
+| `kem_key_exists` | the user already has an X-Wing key (another device added it) | fetch and use it |
+| `wrap_downgrade` | a rotation would re-seal a version 2 member with version 1 | update the client |
 | `already_member`, `username_taken` | as named | — |
 
 ```
-Auth  (unchanged from v0.2)
-  POST   /auth/register              { username, auth_key, kdf_salt, wrapped_umk, public_key, wrapped_privkey }
+Auth
+  POST   /auth/register              { username, auth_key, kdf_salt, wrapped_umk, public_key, wrapped_privkey,
+                                        kem_public_key?, wrapped_kem_privkey? }     (both or neither)
   POST   /auth/login                 { username, auth_key } -> { access_token, refresh_token, kdf_salt,
-                                        kdf_params, wrapped_umk, wrapped_privkey, public_key }
+                                        kdf_params, wrapped_umk, wrapped_privkey, public_key,
+                                        kem_public_key|null, wrapped_kem_privkey|null }
   POST   /auth/refresh               { refresh_token } -> { access_token, refresh_token }
   POST   /auth/logout                { refresh_token }
   POST   /auth/change-passphrase     { current_auth_key, new_auth_key, new_kdf_salt, new_wrapped_umk }
@@ -278,18 +342,21 @@ Auth  (unchanged from v0.2)
 Users
   GET    /users/me                   -> { user_id, username, display_name, public_key, created_at }
   PATCH  /users/me                   { display_name: string|null } -> { display_name }   (trimmed; blank clears; ≤ 64 chars)
+  GET    /users/me/kem-key           -> { kem_public_key|null, wrapped_kem_privkey|null }
+  POST   /users/me/kem-key           { kem_public_key, wrapped_kem_privkey }   once; then 409 kem_key_exists
   POST   /users/lookup               { user_ids: [≤ 500] } -> [{ user_id, username, display_name }]
                                        only the caller and users sharing an app with them
                                        (any status); others are silently left out
-  GET    /users/:username            -> { user_id, public_key, kdf_salt, kdf_params }   (unauthenticated)
+  GET    /users/:username            -> { user_id, public_key, kem_public_key|null, kdf_salt, kdf_params }   (unauthenticated)
   DELETE /users/me                   { current_auth_key }
 
 Apps
   GET    /apps[?slug=]               -> [App]      caller's active memberships
-  POST   /apps                       { app_id, slug, encrypted_metadata, wrapped_dek } -> App
+  POST   /apps                       { app_id, slug, encrypted_metadata, wrapped_dek, wrap_version? } -> App
   GET    /apps/:id                   -> App        active members only
      App = { app_id, slug, encrypted_metadata, metadata_version, dek_version,
-             role, status, wrapped_dek, last_edit_at }
+             role, status, wrapped_dek, wrap_version, last_edit_at }
+     `wrap_version` defaults to 1 wherever a request omits it.
   PATCH  /apps/:id                   { encrypted_metadata, expected_version, dek_version }
                                       -> { metadata_version }     owner/editor; compare-and-swap
   DELETE /apps/:id                   owner only; cascades
@@ -300,8 +367,10 @@ Rotation  (owner only, §3.1)
   POST   /apps/:id/rotations/:rid/rows         { rows: [{ id, expected_version, type, format, encrypted_json }] }
                                                 (≤ 1000 per request; re-staging an id overwrites it)
   POST   /apps/:id/rotations/:rid/commit       { encrypted_metadata, expected_metadata_version,
-                                                  access: [{ user_id, wrapped_dek }] }
+                                                  access: [{ user_id, wrapped_dek, wrap_version?, invite_note? }] }
                                                 -> { metadata_version, dek_version }
+     `invite_note` replaces a pending member's note. If it is omitted while their
+     wrap version changes, the old note is cleared (it was sealed the old way).
   DELETE /apps/:id/rotations/:rid              abort
 
 App data
@@ -327,14 +396,15 @@ App data
      Single-row shorthands for the batch; a missing row is 404.
 
 Sharing
-  POST   /apps/:id/shares            { recipient_user_id, wrapped_dek, role: "editor"|"viewer",
-                                       invite_note?: sealed_box(recipient pubkey, JSON) ≤ 4 KiB } -> pending row
-  GET    /apps/:id/shares            owner: [{ user_id, username, public_key, role, status, last_edit_at, created_at }]
+  POST   /apps/:id/shares            { recipient_user_id, wrapped_dek, wrap_version?, role: "editor"|"viewer",
+                                       invite_note?: JSON sealed like the DEK, ≤ 8 KiB } -> pending row
+  GET    /apps/:id/shares            owner: [{ user_id, username, public_key, kem_public_key|null, wrap_version,
+                                       role, status, last_edit_at, created_at }]
   PATCH  /apps/:id/shares/:user_id   { role: "editor"|"viewer" }   owner only
   DELETE /apps/:id/shares/:user_id   owner removes a row (no key change: use rotation to revoke)
   GET    /shares/pending             caller's invites (no wrapped_dek): [{ app_id, slug, role, created_at,
-                                       invited_by: { user_id, username, display_name }, invite_note }]
-  POST   /apps/:id/shares/accept     -> { wrapped_dek }
+                                       invited_by: { user_id, username, display_name }, invite_note, wrap_version }]
+  POST   /apps/:id/shares/accept     -> { wrapped_dek, wrap_version }
   POST   /apps/:id/shares/decline
 ```
 
@@ -406,3 +476,22 @@ Migration `0002` runs automatically at startup and rewrites no ciphertext:
   interrupt and resume), then sets `_format: 2`. A rotation also upgrades all rows.
 - The v0.2 HTTP API is not kept: field names changed (`data_id` → `id`,
   `created_at` → `date`), and writes now require versions.
+
+## 11. Upgrading to post-quantum wraps (v0.5)
+
+The server cannot do this alone: it holds neither private keys nor DEKs. Migration
+`0004` rewrites nothing; every existing row stays at wrap version 1 and readable.
+
+1. **Server first.** Older clients keep working against a v0.5 server.
+2. **Then every frontend.** A v0.5 client gives each user an X-Wing key at their next
+   login or unlock, and creates new apps with version 2 right away. A client older than
+   v0.5 cannot open a version 2 app, so deploy all frontends before upgrading apps.
+3. **Then each app**, by its owner: `AppHandle.upgradeKeys()`. It does nothing but report
+   `waitingFor` while a member (pending ones included) has no X-Wing key. Otherwise it
+   rotates the DEK, sealing the new one with version 2 to everyone, and sets `_wrap: 2`.
+
+A rotation is required, not just a new wrap of the same DEK: old wraps survive in
+database backups and would open anything written later under that DEK.
+
+The upgrade is **forward-only**. Whoever copied the database earlier, backups included,
+still has version 1 wraps of the old DEK and the rows encrypted under it.

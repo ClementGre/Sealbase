@@ -4,11 +4,22 @@ use uuid::Uuid;
 
 use crate::models::{AppAccess, Member};
 
+/// One member's re-sealed DEK in a rotation commit.
+pub struct Reseal {
+    pub user_id: Uuid,
+    pub wrapped_dek: Vec<u8>,
+    pub wrap_version: i16,
+    /// Replaces a pending member's invite note.
+    pub invite_note: Option<Vec<u8>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn create(
     tx: &mut sqlx::PgConnection,
     app_id: Uuid,
     user_id: Uuid,
     wrapped_dek: &[u8],
+    wrap_version: i16,
     role: &str,
     status: &str,
     invite_note: Option<&[u8]>,
@@ -16,13 +27,14 @@ pub async fn create(
     sqlx::query_as!(
         AppAccess,
         r#"
-        INSERT INTO apps_access (app_id, user_id, wrapped_dek, role, status, invite_note)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at
+        INSERT INTO apps_access (app_id, user_id, wrapped_dek, wrap_version, role, status, invite_note)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        RETURNING app_id, user_id, wrapped_dek, wrap_version, role, status, last_edit_at, created_at
         "#,
         app_id,
         user_id,
         wrapped_dek,
+        wrap_version,
         role,
         status,
         invite_note,
@@ -39,7 +51,7 @@ pub async fn find(
     sqlx::query_as!(
         AppAccess,
         r#"
-        SELECT app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at
+        SELECT app_id, user_id, wrapped_dek, wrap_version, role, status, last_edit_at, created_at
         FROM apps_access WHERE app_id = $1 AND user_id = $2
         "#,
         app_id,
@@ -53,7 +65,7 @@ pub async fn list_for_app(executor: impl sqlx::PgExecutor<'_>, app_id: Uuid) -> 
     sqlx::query_as!(
         AppAccess,
         r#"
-        SELECT app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at
+        SELECT app_id, user_id, wrapped_dek, wrap_version, role, status, last_edit_at, created_at
         FROM apps_access WHERE app_id = $1
         ORDER BY created_at
         "#,
@@ -70,7 +82,8 @@ pub async fn list_members(pool: &PgPool, app_id: Uuid) -> sqlx::Result<Vec<Membe
     sqlx::query_as!(
         Member,
         r#"
-        SELECT aa.user_id, u.username, u.display_name, u.public_key, aa.role, aa.status, aa.last_edit_at, aa.created_at
+        SELECT aa.user_id, u.username, u.display_name, u.public_key, u.kem_public_key, aa.wrap_version,
+               aa.role, aa.status, aa.last_edit_at, aa.created_at
         FROM apps_access aa
         JOIN users u ON u.id = aa.user_id
         WHERE aa.app_id = $1
@@ -93,7 +106,7 @@ pub async fn set_role(
         r#"
         UPDATE apps_access SET role = $3
         WHERE app_id = $1 AND user_id = $2 AND role <> 'owner'
-        RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at
+        RETURNING app_id, user_id, wrapped_dek, wrap_version, role, status, last_edit_at, created_at
         "#,
         app_id,
         user_id,
@@ -114,6 +127,7 @@ pub struct PendingShare {
     pub owner_display_name: Option<String>,
     /// Sealed to the recipient by the owner's client; opaque here.
     pub invite_note: Option<Vec<u8>>,
+    pub wrap_version: i16,
 }
 
 /// Caller's incoming pending shares. `wrapped_dek` is intentionally excluded
@@ -128,7 +142,7 @@ pub async fn list_pending_for_user(
         r#"
         SELECT aa.app_id, a.slug, aa.role, aa.created_at,
                a.owner_id, o.username AS owner_username, o.display_name AS owner_display_name,
-               aa.invite_note
+               aa.invite_note, aa.wrap_version
         FROM apps_access aa
         JOIN apps a ON a.id = aa.app_id
         JOIN users o ON o.id = a.owner_id
@@ -151,7 +165,7 @@ pub async fn accept(
         r#"
         UPDATE apps_access SET status = 'active', invite_note = NULL
         WHERE app_id = $1 AND user_id = $2 AND status = 'pending'
-        RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at
+        RETURNING app_id, user_id, wrapped_dek, wrap_version, role, status, last_edit_at, created_at
         "#,
         app_id,
         user_id,
@@ -192,13 +206,15 @@ pub async fn bump_last_edit(
 /// Applies a rotation's access list (SPEC.md §3.1) in place: re-seals the new
 /// DEK for every listed member and drops every member not listed. Role,
 /// status (pending stays pending) and `last_edit_at` are preserved — rotation
-/// changes keys, never permissions.
+/// changes keys, never permissions. A pending member's note is
+/// replaced if a new one is given, and dropped if it was sealed with another
+/// wrap version than the row now has.
 pub async fn apply_rotation(
     tx: &mut sqlx::PgConnection,
     app_id: Uuid,
-    access: &[(Uuid, Vec<u8>)],
+    access: &[Reseal],
 ) -> sqlx::Result<()> {
-    let keep: Vec<Uuid> = access.iter().map(|(id, _)| *id).collect();
+    let keep: Vec<Uuid> = access.iter().map(|a| a.user_id).collect();
     sqlx::query!(
         "DELETE FROM apps_access WHERE app_id = $1 AND NOT (user_id = ANY($2))",
         app_id,
@@ -206,12 +222,24 @@ pub async fn apply_rotation(
     )
     .execute(&mut *tx)
     .await?;
-    for (user_id, wrapped_dek) in access {
+    for a in access {
         sqlx::query!(
-            "UPDATE apps_access SET wrapped_dek = $3 WHERE app_id = $1 AND user_id = $2",
+            r#"
+            UPDATE apps_access
+            SET wrapped_dek = $3,
+                wrap_version = $4,
+                invite_note = CASE
+                    WHEN status <> 'pending' THEN NULL
+                    WHEN $5::bytea IS NOT NULL THEN $5
+                    WHEN wrap_version = $4 THEN invite_note
+                END
+            WHERE app_id = $1 AND user_id = $2
+            "#,
             app_id,
-            user_id,
-            wrapped_dek,
+            a.user_id,
+            a.wrapped_dek,
+            a.wrap_version,
+            a.invite_note.as_deref(),
         )
         .execute(&mut *tx)
         .await?;

@@ -5,7 +5,7 @@ import * as crypto from './crypto.js'
 import { isConflict, SealbaseError } from './http.js'
 import type { CacheMeta, CacheStore } from './cache.js'
 import type { Session } from './session.js'
-import type { Api, Role, Status, WireApp, WireBatch, WireBatchResult, WireRow } from './wire.js'
+import type { Api, Role, Status, WireApp, WireBatch, WireBatchResult, WireMember, WirePublicUser, WireReseal, WireRow } from './wire.js'
 
 export type DateInput = Date | string
 
@@ -63,11 +63,15 @@ export interface Member {
   status: Status
   lastEditAt: string | null
   /**
-   * True when the server now reports a different public key than the one
+   * True when the server now reports different public keys than the ones
    * pinned in this app's metadata when the member was added. Rotation
    * refuses to seal to such a member: it means a misbehaving server.
    */
   keyMismatch: boolean
+  /** The app's key is sealed to this member with the post-quantum hybrid. */
+  postQuantum: boolean
+  /** The member has an X-Wing key (made when they sign in with a v0.6+ client). */
+  hasKemKey: boolean
 }
 
 export interface CacheOptions {
@@ -88,6 +92,8 @@ export interface AppContext {
 interface DirectoryEntry {
   username: string
   publicKeyB64: string
+  /** X-Wing public key; missing until pinned (SPEC.md §2.3). */
+  kemPublicKeyB64?: string
 }
 
 /** Reserved metadata keys start with `_`; apps never see them. */
@@ -96,6 +102,8 @@ interface SystemMetadata {
   _secret?: string
   /** 2 once every data row uses blind type tags. */
   _format?: 2
+  /** 2 while the current DEK has only ever been sealed post-quantum. */
+  _wrap?: 2
 }
 type RawMetadata = SystemMetadata & Record<string, unknown>
 
@@ -118,6 +126,24 @@ function userFields(raw: RawMetadata): Record<string, unknown> {
 
 function systemFields(raw: RawMetadata): SystemMetadata {
   return Object.fromEntries(Object.entries(raw).filter(([k]) => k.startsWith('_'))) as SystemMetadata
+}
+
+/** Whether the keys the server reports are those pinned earlier. A user who
+ *  had no X-Wing key when pinned may have one now; a pinned one never goes away. */
+function matchesPin(pin: DirectoryEntry | undefined, user: Pick<WirePublicUser, 'public_key' | 'kem_public_key'>): boolean {
+  if (!pin) return true
+  return pin.publicKeyB64 === user.public_key && (!pin.kemPublicKeyB64 || pin.kemPublicKeyB64 === user.kem_public_key)
+}
+
+function recipientKeys(user: Pick<WirePublicUser, 'public_key' | 'kem_public_key'>): crypto.RecipientKeys {
+  return {
+    publicKey: crypto.b64decode(user.public_key),
+    kemPublicKey: user.kem_public_key ? crypto.b64decode(user.kem_public_key) : null,
+  }
+}
+
+function directoryEntry(username: string, user: Pick<WirePublicUser, 'public_key' | 'kem_public_key'>): DirectoryEntry {
+  return { username, publicKeyB64: user.public_key, ...(user.kem_public_key && { kemPublicKeyB64: user.kem_public_key }) }
 }
 
 function isNewer(a: WireRow, b: WireRow | undefined): boolean {
@@ -181,9 +207,9 @@ export class AppHandle {
 
   /** @internal */
   applyWire(w: WireApp): void {
-    const { publicKey, privateKey } = this.ctx.session.getVault()
+    const session = this.ctx.session
     const rotated = this.dekVersion !== undefined && w.dek_version !== this.dekVersion
-    this.dek = crypto.openSealBox(publicKey, privateKey, crypto.b64decode(w.wrapped_dek))
+    this.dek = session.openSealed(w.wrap_version, w.wrapped_dek, crypto.AAD.wrappedDek(this.id, session.user!.id))
     this.raw = crypto.decryptJson<RawMetadata>(this.dek, crypto.b64decode(w.encrypted_metadata), crypto.AAD.appMetadata(this.id))
     this.role = w.role
     this.status = w.status
@@ -268,6 +294,19 @@ export class AppHandle {
   async ensureSecret(): Promise<void> {
     if (this.keys || !this.canWrite) return
     await this.mutateRaw((raw) => (raw._secret ? raw : { ...raw, _secret: crypto.b64encode(crypto.generateAppSecret()) }))
+  }
+
+  /**
+   * @internal Vouches for our own X-Wing key in the encrypted metadata, which
+   * the server can't forge, so the owner's next rotation needn't trust the
+   * server for it. Best effort: opening an app must not fail over this.
+   */
+  async pinOwnKey(): Promise<void> {
+    const { user } = this.ctx.session
+    const { kem } = this.ctx.session.getVault()
+    if (!user || !kem || !this.canWrite || this.raw._directory?.[user.id]?.kemPublicKeyB64) return
+    const entry: DirectoryEntry = { username: user.username, publicKeyB64: user.publicKeyB64, kemPublicKeyB64: crypto.b64encode(kem.publicKey) }
+    await this.mutateRaw((raw) => ({ ...raw, _directory: { ...raw._directory, [user.id]: entry } })).catch(() => {})
   }
 
   private requireKeys(): crypto.AppKeys {
@@ -661,13 +700,19 @@ export class AppHandle {
       role: m.role,
       status: m.status,
       lastEditAt: m.last_edit_at,
-      keyMismatch: dir[m.user_id] !== undefined && dir[m.user_id]!.publicKeyB64 !== m.public_key,
+      keyMismatch: !matchesPin(dir[m.user_id], m),
+      postQuantum: m.wrap_version === 2,
+      hasKemKey: !!m.kem_public_key,
     }))
   }
 
   /**
-   * Invites a user (owner only). Their public key is pinned in the app
-   * metadata so later rotations seal to the key seen today.
+   * Invites a user (owner only). Their public keys are pinned in the app
+   * metadata so later rotations seal to the keys seen today.
+   *
+   * Fails with code `recipient_needs_upgrade` if the app is post-quantum and
+   * the user has no X-Wing key yet: they get one by signing in once with an
+   * up-to-date client.
    *
    * `note` is sealed to the recipient and readable before they accept
    * (`PendingShare.note`), so they can see what they're invited to. By default
@@ -676,16 +721,31 @@ export class AppHandle {
    */
   async share(username: string, role: 'editor' | 'viewer' = 'editor', options: { note?: Record<string, unknown> | null } = {}): Promise<void> {
     const user = await this.ctx.api.userByName(username)
-    const recipientKey = crypto.b64decode(user.public_key)
-    const wrapped = crypto.sealBox(recipientKey, this.dek)
     const name = this.metadata.name
     const note = options.note === undefined ? (typeof name === 'string' ? { name } : null) : options.note
-    const sealedNote = note ? crypto.b64encode(crypto.sealBox(recipientKey, new TextEncoder().encode(JSON.stringify(note)))) : undefined
-    await this.mutateRaw((raw) => ({
-      ...raw,
-      _directory: { ...(raw._directory ?? {}), [user.user_id]: { username, publicKeyB64: user.public_key } },
-    }))
-    await this.ctx.api.share(this.id, { recipient_user_id: user.user_id, wrapped_dek: crypto.b64encode(wrapped), role, invite_note: sealedNote })
+    await this.mutateRaw((raw) => {
+      if (!matchesPin(raw._directory?.[user.user_id], user)) {
+        throw new Error(`the server reports a different public key for ${username}; refusing to share`)
+      }
+      if (raw._wrap === 2 && !user.kem_public_key) {
+        throw new SealbaseError(409, `${username} must sign in once with an up-to-date app before you can share with them`, 'recipient_needs_upgrade')
+      }
+      return { ...raw, _directory: { ...raw._directory, [user.user_id]: directoryEntry(username, user) } }
+    })
+    // After the metadata write, which reloads the key if the app was rotated.
+    const keys = recipientKeys(user)
+    const wrapped = crypto.sealTo(keys, this.dek, crypto.AAD.wrappedDek(this.id, user.user_id))
+    await this.ctx.api.share(this.id, {
+      recipient_user_id: user.user_id,
+      wrapped_dek: crypto.b64encode(wrapped.blob),
+      wrap_version: wrapped.version,
+      role,
+      invite_note: note ? this.sealNote(keys, user.user_id, note) : undefined,
+    })
+  }
+
+  private sealNote(to: crypto.RecipientKeys, userId: string, note: Record<string, unknown>): string {
+    return crypto.b64encode(crypto.sealTo(to, new TextEncoder().encode(JSON.stringify(note)), crypto.AAD.inviteNote(this.id, userId)).blob)
   }
 
   /** Switches a member between editor and read-only viewer (owner only). */
@@ -746,15 +806,15 @@ export class AppHandle {
         if (wire.dek_version !== this.dekVersion) throw new Error('the app was rotated concurrently')
         const raw = crypto.decryptJson<RawMetadata>(oldDek, crypto.b64decode(wire.encrypted_metadata), crypto.AAD.appMetadata(this.id))
         const members = (await api.listMembers(this.id)).filter((m) => !exclude.has(m.user_id))
-        const access = members.map((m) => {
-          const pinned = raw._directory?.[m.user_id]?.publicKeyB64
-          if (pinned && pinned !== m.public_key) {
-            throw new Error(`the server reports a different public key for ${m.username}; refusing to rotate`)
-          }
-          return { user_id: m.user_id, wrapped_dek: crypto.b64encode(crypto.sealBox(crypto.b64decode(pinned ?? m.public_key), newDek)) }
-        })
-        const directory = Object.fromEntries(Object.entries(raw._directory ?? {}).filter(([id]) => !exclude.has(id)))
-        const newRaw: RawMetadata = { ...raw, _directory: directory, _format: 2 }
+        const access = members.map((m) => this.reseal(raw, m, newDek))
+        const allHybrid = access.every((a) => a.wrap_version === 2)
+        if (raw._wrap === 2 && !allHybrid) {
+          throw new Error('the server hides a member\'s X-Wing key; refusing to rotate')
+        }
+        // Only members who stay, each pinned to the keys used just now.
+        const directory = Object.fromEntries(members.map((m) => [m.user_id, directoryEntry(m.username, m)]))
+        const { _wrap: _, ...rest } = raw
+        const newRaw: RawMetadata = { ...rest, _directory: directory, _format: 2, ...(allHybrid && { _wrap: 2 as const }) }
         try {
           const res = await api.commitRotation(this.id, rotationId, {
             encrypted_metadata: crypto.b64encode(crypto.encryptJson(newDek, newRaw, crypto.AAD.appMetadata(this.id))),
@@ -788,6 +848,60 @@ export class AppHandle {
       await api.abortRotation(this.id, rotationId).catch(() => {})
       throw e
     }
+  }
+
+  /** One member's entry in a rotation commit: the new DEK, sealed to their pinned keys. */
+  private reseal(raw: RawMetadata, m: WireMember, newDek: Uint8Array): WireReseal {
+    const user = this.ctx.session.user!
+    // Our own keys come from the session, not from the server.
+    const ownKem = this.ctx.session.getVault().kem
+    const pin: DirectoryEntry | undefined =
+      m.user_id === user.id
+        ? { username: user.username, publicKeyB64: user.publicKeyB64, ...(ownKem && { kemPublicKeyB64: crypto.b64encode(ownKem.publicKey) }) }
+        : raw._directory?.[m.user_id]
+    if (!matchesPin(pin, m)) {
+      throw new Error(`the server reports a different public key for ${m.username}; refusing to rotate`)
+    }
+    const keys = recipientKeys(m)
+    const wrapped = crypto.sealTo(keys, newDek, crypto.AAD.wrappedDek(this.id, m.user_id))
+    // A pending invite's note is sealed like the DEK. We can't read the old
+    // one, so when the version changes it's replaced by the default note.
+    const reNote = m.status === 'pending' && wrapped.version !== (m.wrap_version ?? 1) && typeof raw.name === 'string'
+    return {
+      user_id: m.user_id,
+      wrapped_dek: crypto.b64encode(wrapped.blob),
+      wrap_version: wrapped.version,
+      ...(reNote && { invite_note: this.sealNote(keys, m.user_id, { name: raw.name }) }),
+    }
+  }
+
+  // --- post-quantum upgrade (SPEC.md §11) -----------------------------------------
+
+  /**
+   * True while the app's key is, or was, sealed with X25519 alone. Always
+   * false on a server that doesn't support X-Wing keys yet.
+   */
+  get needsKeyUpgrade(): boolean {
+    return this.raw._wrap !== 2 && this.ctx.session.hasKemKey
+  }
+
+  /**
+   * Moves the app to post-quantum key wrapping (owner only) by rotating its
+   * key. Every member, pending ones included, needs an X-Wing key first; they
+   * get one by signing in once with an up-to-date client. While some don't,
+   * nothing happens and their usernames are returned in `waitingFor`.
+   *
+   * Clients older than v0.6 can't open the app afterwards.
+   */
+  async upgradeKeys(opts: { onProgress?: (staged: number) => void | Promise<void> } = {}): Promise<{ upgraded: boolean; waitingFor: string[] }> {
+    if (!this.isOwner) throw new Error('only the owner can upgrade the key')
+    await this.ctx.session.ensureKemKey()
+    if (!this.ctx.session.hasKemKey) throw new Error('this server does not support post-quantum keys yet')
+    if (!this.needsKeyUpgrade) return { upgraded: false, waitingFor: [] }
+    const waitingFor = (await this.ctx.api.listMembers(this.id)).filter((m) => !m.kem_public_key).map((m) => m.username)
+    if (waitingFor.length) return { upgraded: false, waitingFor }
+    await this.rotateKey(opts)
+    return { upgraded: !this.needsKeyUpgrade, waitingFor: [] }
   }
 
   // --- legacy data migration ------------------------------------------------------

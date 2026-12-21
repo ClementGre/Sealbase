@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at\n        FROM apps_access WHERE app_id = $1\n        ORDER BY created_at\n        ",
+  "query": "\n        INSERT INTO apps_access (app_id, user_id, wrapped_dek, wrap_version, role, status, invite_note)\n        VALUES ($1, $2, $3, $4, $5, $6, $7)\n        RETURNING app_id, user_id, wrapped_dek, wrap_version, role, status, last_edit_at, created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,17 @@
       },
       {
         "ordinal": 3,
+        "name": "wrap_version",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "apps_access",
+            "name": "wrap_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "role",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "last_edit_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -83,10 +94,17 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Int2",
+        "Text",
+        "Text",
+        "Bytea"
       ]
     },
     "nullable": [
+      false,
       false,
       false,
       false,
@@ -96,5 +114,5 @@
       false
     ]
   },
-  "hash": "7fabf2348c417ed8a1e8462bbc0207833391059dedc69545cc5d8e0a09a20de8"
+  "hash": "4225f77a7a55a82afd3bc8e730c0ba8bfebffb46a5c68ac087929781371793ec"
 }

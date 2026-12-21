@@ -29,6 +29,36 @@ pub async fn display_name(pool: &PgPool, user_id: Uuid) -> AppResult<Option<Stri
     Ok(users::display_name(pool, user_id).await?)
 }
 
+const KEM_PUBLIC_KEY_LEN: usize = 1216; // X-Wing
+const WRAPPED_KEM_PRIVKEY_LEN: usize = 24 + 32 + 16; // nonce || seed || tag
+
+/// Shape check only: the server can't tell whether the two halves match.
+pub fn check_kem_key(kem_public_key: &[u8], wrapped_kem_privkey: &[u8]) -> AppResult<()> {
+    if kem_public_key.len() != KEM_PUBLIC_KEY_LEN {
+        return Err(AppError::BadRequest(format!("kem_public_key must be {KEM_PUBLIC_KEY_LEN} bytes")));
+    }
+    if wrapped_kem_privkey.len() != WRAPPED_KEM_PRIVKEY_LEN {
+        return Err(AppError::BadRequest(format!(
+            "wrapped_kem_privkey must be {WRAPPED_KEM_PRIVKEY_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Adds the caller's X-Wing key pair (SPEC.md §2.3). Write-once.
+pub async fn set_kem_key(
+    pool: &PgPool,
+    user_id: Uuid,
+    kem_public_key: &[u8],
+    wrapped_kem_privkey: &[u8],
+) -> AppResult<()> {
+    check_kem_key(kem_public_key, wrapped_kem_privkey)?;
+    if !users::set_kem_key(pool, user_id, kem_public_key, wrapped_kem_privkey).await? {
+        return Err(AppError::conflict("kem_key_exists", "this user already has an X-Wing key"));
+    }
+    Ok(())
+}
+
 pub async fn lookup(pool: &PgPool, caller: Uuid, ids: &[Uuid]) -> AppResult<Vec<users::UserSummary>> {
     if ids.len() > 500 {
         return Err(AppError::BadRequest("at most 500 user_ids per lookup".into()));

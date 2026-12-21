@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT a.id AS app_id, a.slug, a.encrypted_metadata, a.metadata_version, a.dek_version,\n               aa.role, aa.status, aa.wrapped_dek, aa.last_edit_at\n        FROM apps_access aa\n        JOIN apps a ON a.id = aa.app_id\n        WHERE aa.user_id = $1 AND aa.status = 'active'\n          AND ($2::text IS NULL OR a.slug = $2)\n        ORDER BY a.created_at\n        ",
+  "query": "\n        SELECT a.id AS app_id, a.slug, a.encrypted_metadata, a.metadata_version, a.dek_version,\n               aa.role, aa.status, aa.wrapped_dek, aa.wrap_version, aa.last_edit_at\n        FROM apps_access aa\n        JOIN apps a ON a.id = aa.app_id\n        WHERE aa.app_id = $1 AND aa.user_id = $2\n        ",
   "describe": {
     "columns": [
       {
@@ -93,6 +93,17 @@
       },
       {
         "ordinal": 8,
+        "name": "wrap_version",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "apps_access",
+            "name": "wrap_version"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
         "name": "last_edit_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -106,7 +117,7 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Text"
+        "Uuid"
       ]
     },
     "nullable": [
@@ -118,8 +129,9 @@
       false,
       false,
       false,
+      false,
       true
     ]
   },
-  "hash": "878cd9376ece446c161cbc481ce77050f8b3671d533a73c88e67ee8fc126a897"
+  "hash": "fa597b857716ffe80c5a92b987f900721649df85af0e9a6116a1026725263765"
 }

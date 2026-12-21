@@ -137,7 +137,7 @@ pub async fn list_active_for_user(
         AppWithAccess,
         r#"
         SELECT a.id AS app_id, a.slug, a.encrypted_metadata, a.metadata_version, a.dek_version,
-               aa.role, aa.status, aa.wrapped_dek, aa.last_edit_at
+               aa.role, aa.status, aa.wrapped_dek, aa.wrap_version, aa.last_edit_at
         FROM apps_access aa
         JOIN apps a ON a.id = aa.app_id
         WHERE aa.user_id = $1 AND aa.status = 'active'
@@ -162,7 +162,7 @@ pub async fn find_with_access_for_user(
         AppWithAccess,
         r#"
         SELECT a.id AS app_id, a.slug, a.encrypted_metadata, a.metadata_version, a.dek_version,
-               aa.role, aa.status, aa.wrapped_dek, aa.last_edit_at
+               aa.role, aa.status, aa.wrapped_dek, aa.wrap_version, aa.last_edit_at
         FROM apps_access aa
         JOIN apps a ON a.id = aa.app_id
         WHERE aa.app_id = $1 AND aa.user_id = $2

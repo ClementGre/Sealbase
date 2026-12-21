@@ -23,6 +23,11 @@ pub struct RegisterRequest {
     pub wrapped_umk: B64,
     pub public_key: B64,
     pub wrapped_privkey: B64,
+    /// X-Wing key pair (SPEC.md §2.3); absent from clients before v0.5.
+    #[serde(default)]
+    pub kem_public_key: Option<B64>,
+    #[serde(default)]
+    pub wrapped_kem_privkey: Option<B64>,
 }
 
 #[derive(Serialize)]
@@ -43,6 +48,8 @@ pub async fn register(
         &body.wrapped_umk.0,
         &body.public_key.0,
         &body.wrapped_privkey.0,
+        body.kem_public_key.as_ref().map(|k| k.0.as_slice()),
+        body.wrapped_kem_privkey.as_ref().map(|k| k.0.as_slice()),
     )
     .await?;
     Ok((
@@ -69,6 +76,8 @@ pub struct LoginResponse {
     pub wrapped_umk: B64,
     pub wrapped_privkey: B64,
     pub public_key: B64,
+    pub kem_public_key: Option<B64>,
+    pub wrapped_kem_privkey: Option<B64>,
 }
 
 /// Resolves the client IP used for per-IP login rate limiting. Defaults to the
@@ -108,6 +117,8 @@ pub async fn login(
         wrapped_umk: result.wrapped_umk.into(),
         wrapped_privkey: result.wrapped_privkey.into(),
         public_key: result.public_key.into(),
+        kem_public_key: result.kem_public_key.map(Into::into),
+        wrapped_kem_privkey: result.wrapped_kem_privkey.map(Into::into),
     }))
 }
 

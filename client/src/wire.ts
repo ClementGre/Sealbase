@@ -1,7 +1,7 @@
 // Raw endpoint wrappers (SPEC.md §5). Binary fields are base64 strings, field
 // names are the server's. No crypto, no state.
 import type { Http } from './http.js'
-import type { KdfParams } from './crypto.js'
+import type { KdfParams, WrapVersion } from './crypto.js'
 
 export type Role = 'owner' | 'editor' | 'viewer'
 export type Status = 'pending' | 'active'
@@ -15,6 +15,8 @@ export interface WireApp {
   role: Role
   status: Status
   wrapped_dek: string
+  /** Absent on servers before v0.5 (always 1). */
+  wrap_version?: WrapVersion
   last_edit_at: string | null
 }
 
@@ -91,10 +93,21 @@ export interface WireMember {
   username: string
   display_name: string | null
   public_key: string
+  /** This and `wrap_version`: absent on servers before v0.5. */
+  kem_public_key?: string | null
+  wrap_version?: WrapVersion
   role: Role
   status: Status
   last_edit_at: string | null
   created_at: string
+}
+
+export interface WireReseal {
+  user_id: string
+  wrapped_dek: string
+  wrap_version: WrapVersion
+  /** Replaces a pending member's note. */
+  invite_note?: string
 }
 
 export interface WireUserSummary {
@@ -111,6 +124,7 @@ export interface WirePendingShare {
   /** Absent on servers before v0.4. */
   invited_by?: WireUserSummary
   invite_note?: string | null
+  wrap_version?: WrapVersion
 }
 
 export interface WireLogin {
@@ -121,11 +135,19 @@ export interface WireLogin {
   wrapped_umk: string
   wrapped_privkey: string
   public_key: string
+  kem_public_key?: string | null
+  wrapped_kem_privkey?: string | null
+}
+
+export interface WireKemKey {
+  kem_public_key: string | null
+  wrapped_kem_privkey: string | null
 }
 
 export interface WirePublicUser {
   user_id: string
   public_key: string
+  kem_public_key?: string | null
   kdf_salt: string
   kdf_params: KdfParams
 }
@@ -141,6 +163,8 @@ export class Api {
     wrapped_umk: string
     public_key: string
     wrapped_privkey: string
+    kem_public_key: string
+    wrapped_kem_privkey: string
   }) {
     return this.http.post<unknown>('/auth/register', body, { auth: false })
   }
@@ -171,6 +195,13 @@ export class Api {
   updateMe(body: { display_name: string | null }) {
     return this.http.patch<{ display_name: string | null }>('/users/me', body)
   }
+  getKemKey() {
+    return this.http.get<WireKemKey>('/users/me/kem-key')
+  }
+  /** Once per user; 409 `kem_key_exists` afterwards. */
+  setKemKey(body: { kem_public_key: string; wrapped_kem_privkey: string }) {
+    return this.http.post<void>('/users/me/kem-key', body)
+  }
   lookupUsers(userIds: string[]) {
     return this.http.post<WireUserSummary[]>('/users/lookup', { user_ids: userIds })
   }
@@ -188,7 +219,7 @@ export class Api {
   getApp(appId: string) {
     return this.http.get<WireApp>(`/apps/${appId}`)
   }
-  createApp(body: { app_id: string; slug: string; encrypted_metadata: string; wrapped_dek: string }) {
+  createApp(body: { app_id: string; slug: string; encrypted_metadata: string; wrapped_dek: string; wrap_version: WrapVersion }) {
     return this.http.post<WireApp>('/apps', body)
   }
   patchApp(appId: string, body: { encrypted_metadata: string; expected_version: number; dek_version: number }) {
@@ -217,7 +248,7 @@ export class Api {
   commitRotation(
     appId: string,
     rotationId: string,
-    body: { encrypted_metadata: string; expected_metadata_version: number; access: { user_id: string; wrapped_dek: string }[] },
+    body: { encrypted_metadata: string; expected_metadata_version: number; access: WireReseal[] },
   ) {
     return this.http.post<{ metadata_version: number; dek_version: number }>(
       `/apps/${appId}/rotations/${rotationId}/commit`,
@@ -243,7 +274,7 @@ export class Api {
   listMembers(appId: string) {
     return this.http.get<WireMember[]>(`/apps/${appId}/shares`)
   }
-  share(appId: string, body: { recipient_user_id: string; wrapped_dek: string; role: 'editor' | 'viewer'; invite_note?: string }) {
+  share(appId: string, body: { recipient_user_id: string; wrapped_dek: string; wrap_version: WrapVersion; role: 'editor' | 'viewer'; invite_note?: string }) {
     return this.http.post<unknown>(`/apps/${appId}/shares`, body)
   }
   setRole(appId: string, userId: string, role: 'editor' | 'viewer') {
@@ -256,7 +287,7 @@ export class Api {
     return this.http.get<WirePendingShare[]>('/shares/pending')
   }
   acceptShare(appId: string) {
-    return this.http.post<{ wrapped_dek: string }>(`/apps/${appId}/shares/accept`)
+    return this.http.post<{ wrapped_dek: string; wrap_version?: WrapVersion }>(`/apps/${appId}/shares/accept`)
   }
   declineShare(appId: string) {
     return this.http.post<void>(`/apps/${appId}/shares/decline`)

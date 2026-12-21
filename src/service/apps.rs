@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -6,10 +6,32 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{AppWithAccess, role};
+use crate::models::{AppWithAccess, role, wrap};
+use crate::repository::apps_access::Reseal;
 use crate::repository::rotations::{self, StagedRow};
 use crate::repository::{apps, apps_access, audit};
 use crate::service::data::{require_active, require_writer};
+
+/// X-Wing ciphertext || nonce || tag: what any version 2 wrap has at least.
+const HYBRID_OVERHEAD: usize = 1120 + 24 + 16;
+
+/// Shape check of a sealed DEK, so a client can't label a legacy wrap as
+/// post-quantum by mistake.
+pub fn check_wrap(wrap_version: i16, wrapped_dek: &[u8]) -> AppResult<()> {
+    match wrap_version {
+        wrap::X25519 => Ok(()),
+        wrap::HYBRID if wrapped_dek.len() > HYBRID_OVERHEAD => Ok(()),
+        wrap::HYBRID => Err(AppError::BadRequest("wrapped_dek is too short for wrap_version 2".into())),
+        _ => Err(AppError::BadRequest("wrap_version must be 1 or 2".into())),
+    }
+}
+
+pub fn check_invite_note(note: Option<&[u8]>) -> AppResult<()> {
+    if note.is_some_and(|n| n.len() > 8192) {
+        return Err(AppError::BadRequest("invite_note must be at most 8192 bytes".into()));
+    }
+    Ok(())
+}
 
 pub async fn create_app(
     pool: &PgPool,
@@ -18,10 +40,13 @@ pub async fn create_app(
     slug: &str,
     encrypted_metadata: &[u8],
     wrapped_dek: &[u8],
+    wrap_version: i16,
 ) -> AppResult<AppWithAccess> {
+    check_wrap(wrap_version, wrapped_dek)?;
     let mut tx = pool.begin().await?;
     let app = apps::create(&mut *tx, app_id, owner_id, slug, encrypted_metadata).await?;
-    let access = apps_access::create(&mut tx, app.id, owner_id, wrapped_dek, role::OWNER, "active", None).await?;
+    let access =
+        apps_access::create(&mut tx, app.id, owner_id, wrapped_dek, wrap_version, role::OWNER, "active", None).await?;
     tx.commit().await?;
 
     Ok(AppWithAccess {
@@ -33,6 +58,7 @@ pub async fn create_app(
         role: access.role,
         status: access.status,
         wrapped_dek: access.wrapped_dek,
+        wrap_version: access.wrap_version,
         last_edit_at: access.last_edit_at,
     })
 }
@@ -188,6 +214,7 @@ pub struct RotationCommitted {
 /// - `rotation_incomplete` listing live rows that were created or edited
 ///   after staging (`missing` / `stale`): stage those and commit again;
 /// - `version_conflict` if the metadata moved on: re-encrypt it and retry;
+/// - `wrap_downgrade` if a member would go from post-quantum back to X25519;
 /// - `stale_rotation` if another rotation committed first: start over.
 pub async fn commit_rotation(
     pool: &PgPool,
@@ -196,8 +223,12 @@ pub async fn commit_rotation(
     rotation_id: Uuid,
     new_encrypted_metadata: &[u8],
     expected_metadata_version: i64,
-    access: Vec<(Uuid, Vec<u8>)>,
+    access: Vec<Reseal>,
 ) -> AppResult<RotationCommitted> {
+    for a in &access {
+        check_wrap(a.wrap_version, &a.wrapped_dek)?;
+        check_invite_note(a.invite_note.as_deref())?;
+    }
     let mut tx = pool.begin().await?;
     let app = apps::lock_for_update(&mut tx, app_id).await?.ok_or(AppError::NotFound)?;
     if app.owner_id != owner_id {
@@ -218,7 +249,7 @@ pub async fn commit_rotation(
         ));
     }
 
-    if !access.iter().any(|(user_id, _)| *user_id == owner_id) {
+    if !access.iter().any(|a| a.user_id == owner_id) {
         return Err(AppError::BadRequest(
             "the access list must include the owner's own re-sealed DEK".into(),
         ));
@@ -226,17 +257,23 @@ pub async fn commit_rotation(
     // Rotation re-seals for existing members (pending ones included) and
     // drops omitted ones; it never adds members — that goes through the
     // share/accept flow, which requires the recipient's consent.
-    let members: HashSet<Uuid> = apps_access::list_for_app(&mut *tx, app_id)
+    let members: HashMap<Uuid, i16> = apps_access::list_for_app(&mut *tx, app_id)
         .await?
         .into_iter()
-        .map(|a| a.user_id)
+        .map(|a| (a.user_id, a.wrap_version))
         .collect();
     let mut seen = HashSet::new();
-    for (user_id, _) in &access {
-        if !members.contains(user_id) {
+    for Reseal { user_id, wrap_version, .. } in &access {
+        let Some(current_wrap) = members.get(user_id) else {
             return Err(AppError::BadRequest(format!(
                 "user {user_id} is not a member of this app; rotation cannot add new members"
             )));
+        };
+        if wrap_version < current_wrap {
+            return Err(AppError::conflict(
+                "wrap_downgrade",
+                format!("user {user_id} already has a post-quantum wrap; update this client"),
+            ));
         }
         if !seen.insert(*user_id) {
             return Err(AppError::BadRequest(format!("user {user_id} appears twice in the access list")));

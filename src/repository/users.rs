@@ -16,16 +16,19 @@ pub async fn create(
     wrapped_umk: &[u8],
     public_key: &[u8],
     wrapped_privkey: &[u8],
+    kem_public_key: Option<&[u8]>,
+    wrapped_kem_privkey: Option<&[u8]>,
 ) -> sqlx::Result<User> {
     sqlx::query_as!(
         User,
         r#"
         INSERT INTO users
             (id, username, auth_hash, auth_salt, kdf_salt, kdf_params,
-             wrapped_umk, public_key, wrapped_privkey)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             wrapped_umk, public_key, wrapped_privkey, kem_public_key, wrapped_kem_privkey)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         RETURNING id, username, auth_hash, auth_salt, kdf_salt, kdf_params,
-                  wrapped_umk, public_key, wrapped_privkey, created_at
+                  wrapped_umk, public_key, wrapped_privkey,
+               kem_public_key, wrapped_kem_privkey, created_at
         "#,
         id,
         username,
@@ -36,6 +39,8 @@ pub async fn create(
         wrapped_umk,
         public_key,
         wrapped_privkey,
+        kem_public_key,
+        wrapped_kem_privkey,
     )
     .fetch_one(pool)
     .await
@@ -46,7 +51,8 @@ pub async fn find_by_username(pool: &PgPool, username: &str) -> sqlx::Result<Opt
         User,
         r#"
         SELECT id, username, auth_hash, auth_salt, kdf_salt, kdf_params,
-               wrapped_umk, public_key, wrapped_privkey, created_at
+               wrapped_umk, public_key, wrapped_privkey,
+               kem_public_key, wrapped_kem_privkey, created_at
         FROM users WHERE username = $1
         "#,
         username,
@@ -60,7 +66,8 @@ pub async fn find_by_id(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<User>> {
         User,
         r#"
         SELECT id, username, auth_hash, auth_salt, kdf_salt, kdf_params,
-               wrapped_umk, public_key, wrapped_privkey, created_at
+               wrapped_umk, public_key, wrapped_privkey,
+               kem_public_key, wrapped_kem_privkey, created_at
         FROM users WHERE id = $1
         "#,
         id,
@@ -92,6 +99,29 @@ pub async fn update_passphrase(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Stores the user's X-Wing key pair unless they already have one (it is
+/// write-once: wraps sealed to the current key would become unreadable).
+/// Returns whether it was stored.
+pub async fn set_kem_key(
+    pool: &PgPool,
+    user_id: Uuid,
+    kem_public_key: &[u8],
+    wrapped_kem_privkey: &[u8],
+) -> sqlx::Result<bool> {
+    let result = sqlx::query!(
+        r#"
+        UPDATE users SET kem_public_key = $2, wrapped_kem_privkey = $3
+        WHERE id = $1 AND kem_public_key IS NULL
+        "#,
+        user_id,
+        kem_public_key,
+        wrapped_kem_privkey,
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 pub async fn delete(pool: &PgPool, user_id: Uuid) -> sqlx::Result<()> {

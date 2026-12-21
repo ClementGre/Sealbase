@@ -59,6 +59,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/logout", post(auth::logout))
         .route("/auth/change-passphrase", post(auth::change_passphrase))
         .route("/users/me", get(users::get_me).patch(users::update_me).delete(users::delete_me))
+        .route("/users/me/kem-key", get(users::get_kem_key).post(users::set_kem_key))
         .route("/users/lookup", post(users::lookup))
         .route("/users/{username}", get(users::get_by_username))
         .route(

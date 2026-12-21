@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE apps_access SET status = 'active', invite_note = NULL\n        WHERE app_id = $1 AND user_id = $2 AND status = 'pending'\n        RETURNING app_id, user_id, wrapped_dek, role, status, last_edit_at, created_at\n        ",
+  "query": "\n        UPDATE apps_access SET role = $3\n        WHERE app_id = $1 AND user_id = $2 AND role <> 'owner'\n        RETURNING app_id, user_id, wrapped_dek, wrap_version, role, status, last_edit_at, created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,17 @@
       },
       {
         "ordinal": 3,
+        "name": "wrap_version",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "apps_access",
+            "name": "wrap_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "role",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "last_edit_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -84,10 +95,12 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Text"
       ]
     },
     "nullable": [
+      false,
       false,
       false,
       false,
@@ -97,5 +110,5 @@
       false
     ]
   },
-  "hash": "f14e1eea00025d872268cb7ccadf9fd61c1d105fae1f84c3f5f10b505f511da8"
+  "hash": "ce730328dcfea61ade6d1ecee0303db0a3e737f88009d70bb1f96673139313e9"
 }

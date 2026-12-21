@@ -33,7 +33,8 @@ your data.
   still support server-side filtering.
 - **One wrapping mechanism for ownership *and* sharing.** Each app's DEK is
   sealed individually to every user who has access (owner included) via that
-  user's X25519 public key. Sharing is just another sealed copy of the same DEK.
+  user's public keys, with a hybrid post-quantum scheme (X-Wing: ML-KEM-768 +
+  X25519). Sharing is just another sealed copy of the same DEK.
 - **Split login verifier.** The client derives an `auth_key` and a `kek` from
   the passphrase; only `auth_key` is sent, and the server re-hashes it with its
   own Argon2id + per-user salt. The stored verifier never equals anything on the
@@ -70,7 +71,7 @@ membership, and public-key distribution do.
   [sqlx](https://github.com/launchbadge/sqlx) with compile-time-checked queries
 - **PostgreSQL** (migrations in `migrations/`, applied at startup)
 - **Argon2id**, **HS256 JWT**, **SHA-256** server-side; the heavy crypto
-  (XChaCha20-Poly1305, X25519 sealed boxes) lives entirely in the client
+  (XChaCha20-Poly1305, X-Wing and X25519 sealed boxes) lives entirely in the client
 
 ## Quick start
 
@@ -123,7 +124,7 @@ development). See [.env.example](.env.example) for the full list; the essentials
 ```
 src/            Rust backend (main, config, error, state, crypto, models,
                 repository/, service/, api/)  — see doc/ARCHITECTURE.md
-migrations/     0001 (v0.2 schema) + 0002 (in-place upgrade to v0.3) + 0003 (v0.4, additive)
+migrations/     0001 (v0.2 schema) + 0002 (in-place upgrade to v0.3) + 0003 (v0.4) + 0004 (v0.5), both additive
 client/         sealbase-client, the TypeScript client lib (npm workspace)
 example/vue/    Vue example app on top of the lib (npm workspace)
 doc/            SPEC.md (protocol) + ARCHITECTURE.md (implementation notes)

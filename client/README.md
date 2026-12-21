@@ -144,7 +144,7 @@ the user's cache (`clearCacheOnLogout: false` to keep it).
 await app.share('bob', 'viewer')   // or 'editor' (default); owner only
 await app.share('bob', 'editor', { note: { name: 'Trip', from: 'Alice' } }) // sealed note (default: { name })
 await app.setRole(bobId, 'editor')
-await app.members()                // [{ userId, username, displayName, role, status, keyMismatch }]
+await app.members()                // [{ userId, username, displayName, role, status, keyMismatch, postQuantum, hasKemKey }]
 await app.revoke(bobId)            // rotates the key, re-sealed to everyone else
 await app.removeMember(userId)     // cancel a pending invite (no key change)
 
@@ -164,6 +164,9 @@ await client.lookupUsers([bobId, carolId])    // only people you share an app wi
 Members' public keys are pinned when you share. `keyMismatch: true` means the
 server now reports a different key, and rotation refuses to proceed.
 
+`share()` fails with a 409 `recipient_needs_upgrade` when the app is post-quantum
+(below) and the recipient has never signed in with a 0.6+ client.
+
 ## Key rotation
 
 ```js
@@ -174,6 +177,25 @@ Staged: rows are re-encrypted and uploaded in chunks while the app stays
 writable; one atomic commit swaps everything. Writes that land meanwhile are
 re-staged automatically. Other members' handles pick up the new key on their
 next read or write.
+
+## Post-quantum encryption
+
+Since 0.6 (server v0.5+), app keys are sealed with X-Wing (ML-KEM-768 + X25519)
+on top of the X25519 sealed box. Users get their X-Wing key automatically at
+registration, or at their next login or unlock. New apps use it right away.
+Apps created earlier are upgraded by their owner:
+
+```js
+if (app.isOwner && app.needsKeyUpgrade) {
+  const { upgraded, waitingFor } = await app.upgradeKeys()
+  // waitingFor: usernames that must sign in once with a 0.6+ client first
+}
+```
+
+This rotates the app's key. **Clients older than 0.6 can't open the app
+afterwards**, so deploy 0.6 in every frontend first. It protects against anyone
+who copies the server's data from then on, not copies made before. Details:
+[doc/SPEC.md](../doc/SPEC.md) §2.3 and §11.
 
 ## Upgrading apps created before Sealbase v0.3
 
@@ -206,4 +228,5 @@ BASE_URL=http://127.0.0.1:8080 npm test   # end-to-end against a running server
 
 The server's login rate limit must allow a few dozen logins per minute for the
 tests (`LOGIN_RATE_LIMIT_MAX_ATTEMPTS`). `test/legacy-seed.mjs` writes data the
-way a v0.2 server and client did, for upgrade tests (see its header).
+way a v0.2 server and client did, and `test/x25519-seed.mjs` the way client 0.5 did,
+for upgrade tests (see their headers).

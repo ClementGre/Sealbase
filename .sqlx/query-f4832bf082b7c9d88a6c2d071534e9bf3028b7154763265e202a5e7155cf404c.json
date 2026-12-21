@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT aa.app_id, a.slug, aa.role, aa.created_at,\n               a.owner_id, o.username AS owner_username, o.display_name AS owner_display_name,\n               aa.invite_note\n        FROM apps_access aa\n        JOIN apps a ON a.id = aa.app_id\n        JOIN users o ON o.id = a.owner_id\n        WHERE aa.user_id = $1 AND aa.status = 'pending'\n        ORDER BY aa.created_at\n        ",
+  "query": "\n        SELECT aa.app_id, a.slug, aa.role, aa.created_at,\n               a.owner_id, o.username AS owner_username, o.display_name AS owner_display_name,\n               aa.invite_note, aa.wrap_version\n        FROM apps_access aa\n        JOIN apps a ON a.id = aa.app_id\n        JOIN users o ON o.id = a.owner_id\n        WHERE aa.user_id = $1 AND aa.status = 'pending'\n        ORDER BY aa.created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "invite_note"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "wrap_version",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "apps_access",
+            "name": "wrap_version"
+          }
+        }
       }
     ],
     "parameters": {
@@ -105,8 +116,9 @@
       false,
       false,
       true,
-      true
+      true,
+      false
     ]
   },
-  "hash": "f5935fb2e3983d39ca2a1c0b56f35f856e5239c15578b659d38e44d43c5fdaca"
+  "hash": "f4832bf082b7c9d88a6c2d071534e9bf3028b7154763265e202a5e7155cf404c"
 }

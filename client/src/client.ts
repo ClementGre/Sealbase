@@ -4,7 +4,7 @@ import * as crypto from './crypto.js'
 import { Http } from './http.js'
 import { Session } from './session.js'
 import { defaultStorage, type KeyValueStorage } from './storage.js'
-import { Api, type Role } from './wire.js'
+import { Api, type Role, type WirePendingShare } from './wire.js'
 
 export interface SealbaseClientOptions {
   /** Backend origin, e.g. `https://api.example.com`. */
@@ -120,14 +120,17 @@ export class SealbaseClient {
 
   /** Every app the user is an active member of, optionally of one slug. */
   async listApps(slug?: string): Promise<AppHandle[]> {
+    await this.session.ensureKemKey()
     const rows = await this.api.listApps(slug)
     return rows.map((w) => this.handleFor(w))
   }
 
   /** One app, decrypted. Writers also get its per-app secret ensured. */
   async getApp(appId: string): Promise<AppHandle> {
+    await this.session.ensureKemKey()
     const handle = this.handleFor(await this.api.getApp(appId))
     await handle.ensureSecret()
+    await handle.pinOwnKey()
     return handle
   }
 
@@ -138,25 +141,31 @@ export class SealbaseClient {
   async createApp(slug: string, metadata: Record<string, unknown> = {}): Promise<AppHandle> {
     const user = this.session.user
     if (!user) throw new Error('not signed in')
-    const { publicKey } = this.session.getVault()
+    await this.session.ensureKemKey()
+    const { publicKey, kem } = this.session.getVault()
+    const kemPublicKey = kem?.publicKey ?? null
     const appId = crypto.randomUuidV7()
     const dek = crypto.generateKey()
     const raw = {
       ...Object.fromEntries(Object.entries(metadata).filter(([k]) => !k.startsWith('_'))),
-      _directory: { [user.id]: { username: user.username, publicKeyB64: user.publicKeyB64 } },
+      _directory: { [user.id]: { username: user.username, publicKeyB64: user.publicKeyB64, ...(kemPublicKey && { kemPublicKeyB64: crypto.b64encode(kemPublicKey) }) } },
       _secret: crypto.b64encode(crypto.generateAppSecret()),
       _format: 2,
+      ...(kemPublicKey && { _wrap: 2 }),
     }
+    const sealed = crypto.sealTo({ publicKey, kemPublicKey }, dek, crypto.AAD.wrappedDek(appId, user.id))
     const wire = await this.api.createApp({
       app_id: appId,
       slug,
       encrypted_metadata: crypto.b64encode(crypto.encryptJson(dek, raw, crypto.AAD.appMetadata(appId))),
-      wrapped_dek: crypto.b64encode(crypto.sealBox(publicKey, dek)),
+      wrapped_dek: crypto.b64encode(sealed.blob),
+      wrap_version: sealed.version,
     })
     return this.handleFor(wire)
   }
 
   async pendingShares(): Promise<PendingShare[]> {
+    await this.session.ensureKemKey()
     const rows = await this.api.pendingShares()
     return rows.map((r) => ({
       appId: r.app_id,
@@ -164,14 +173,14 @@ export class SealbaseClient {
       role: r.role,
       createdAt: r.created_at,
       invitedBy: r.invited_by ? summary(r.invited_by) : null,
-      note: r.invite_note ? this.openNote(r.invite_note) : null,
+      note: r.invite_note ? this.openNote(r) : null,
     }))
   }
 
-  private openNote(b64: string): Record<string, unknown> | null {
+  private openNote(r: WirePendingShare): Record<string, unknown> | null {
     try {
-      const { publicKey, privateKey } = this.session.getVault()
-      const value: unknown = JSON.parse(new TextDecoder().decode(crypto.openSealBox(publicKey, privateKey, crypto.b64decode(b64))))
+      const bytes = this.session.openSealed(r.wrap_version, r.invite_note!, crypto.AAD.inviteNote(r.app_id, this.session.user!.id))
+      const value: unknown = JSON.parse(new TextDecoder().decode(bytes))
       return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
     } catch {
       return null
@@ -199,10 +208,10 @@ export class SealbaseClient {
 
   /** Accepts an invite and returns the now-accessible app. */
   async acceptShare(appId: string): Promise<AppHandle> {
-    const { wrapped_dek } = await this.api.acceptShare(appId)
+    await this.session.ensureKemKey()
+    const { wrapped_dek, wrap_version } = await this.api.acceptShare(appId)
     // Fail loudly now if the sealed DEK isn't ours, not on first open.
-    const { publicKey, privateKey } = this.session.getVault()
-    crypto.openSealBox(publicKey, privateKey, crypto.b64decode(wrapped_dek))
+    this.session.openSealed(wrap_version, wrapped_dek, crypto.AAD.wrappedDek(appId, this.session.user!.id))
     return this.getApp(appId)
   }
 

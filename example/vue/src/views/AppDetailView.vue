@@ -22,7 +22,7 @@ const definition = computed(() => (app.value ? getAppDefinition(app.value.slug) 
 const view = computed(() => {
   tick.value
   const a = app.value
-  return a && { name: a.name, role: a.role, isOwner: a.isOwner, canWrite: a.canWrite, needsMigration: a.needsMigration }
+  return a && { name: a.name, role: a.role, isOwner: a.isOwner, canWrite: a.canWrite, needsMigration: a.needsMigration, needsKeyUpgrade: a.needsKeyUpgrade }
 })
 
 async function load() {
@@ -110,6 +110,26 @@ async function migrate() {
   }
 }
 
+// --- post-quantum key upgrade ---
+const upgradingKeys = ref(false)
+const keysUpgraded = ref(false)
+const waitingFor = ref([])
+async function upgradeKeys() {
+  upgradingKeys.value = true
+  error.value = ''
+  try {
+    const res = await app.value.upgradeKeys()
+    waitingFor.value = res.waitingFor
+    keysUpgraded.value = res.upgraded
+    tick.value++
+    await loadMembers()
+  } catch (e) {
+    error.value = errorMessage(e)
+  } finally {
+    upgradingKeys.value = false
+  }
+}
+
 // --- leave / delete ---
 const leaving = ref(false)
 async function leave() {
@@ -176,6 +196,19 @@ const roleLabel = (r) => (r === 'viewer' ? 'read-only' : r)
         <button class="btn-primary" :disabled="migrating" @click="migrate">{{ migrating ? 'Upgrading…' : 'Upgrade now' }}</button>
       </section>
       <p v-if="migrated !== null" class="text-sm text-green-700">Upgraded {{ migrated }} entries.</p>
+
+      <section v-if="view.isOwner && view.needsKeyUpgrade" class="card space-y-2 border-amber-300 bg-amber-50">
+        <h2 class="text-sm font-semibold text-amber-800">Post-quantum encryption available</h2>
+        <p class="text-sm text-amber-900">
+          This re-encrypts the app under a new key that a future quantum computer can't recover from the server's data.
+          Devices still running an older version of this site must reload it to open the app afterwards.
+        </p>
+        <p v-if="waitingFor.length" class="text-sm font-medium text-amber-900">
+          These members must sign in once first: {{ waitingFor.join(', ') }}.
+        </p>
+        <button class="btn-primary" :disabled="upgradingKeys" @click="upgradeKeys">{{ upgradingKeys ? 'Upgrading…' : 'Upgrade now' }}</button>
+      </section>
+      <p v-if="keysUpgraded" class="text-sm text-green-700">This app is now protected by post-quantum encryption.</p>
 
       <section v-if="view.isOwner" class="card space-y-3">
         <h2 class="text-sm font-semibold text-neutral-600">Members</h2>

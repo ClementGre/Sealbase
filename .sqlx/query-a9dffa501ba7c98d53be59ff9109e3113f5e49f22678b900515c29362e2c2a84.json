@@ -46,7 +46,7 @@
     "nullable": [
       false,
       false,
-      false
+      true
     ]
   },
   "hash": "a9dffa501ba7c98d53be59ff9109e3113f5e49f22678b900515c29362e2c2a84"

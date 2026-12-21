@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT aa.user_id, u.username, u.display_name, u.public_key, aa.role, aa.status, aa.last_edit_at, aa.created_at\n        FROM apps_access aa\n        JOIN users u ON u.id = aa.user_id\n        WHERE aa.app_id = $1\n        ORDER BY aa.created_at\n        ",
+  "query": "\n        SELECT aa.user_id, u.username, u.display_name, u.public_key, u.kem_public_key, aa.wrap_version,\n               aa.role, aa.status, aa.last_edit_at, aa.created_at\n        FROM apps_access aa\n        JOIN users u ON u.id = aa.user_id\n        WHERE aa.app_id = $1\n        ORDER BY aa.created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -49,6 +49,28 @@
       },
       {
         "ordinal": 4,
+        "name": "kem_public_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "kem_public_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "wrap_version",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "apps_access",
+            "name": "wrap_version"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "role",
         "type_info": "Text",
         "origin": {
@@ -59,7 +81,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 7,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -70,7 +92,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 8,
         "name": "last_edit_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -81,7 +103,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -102,11 +124,13 @@
       false,
       true,
       false,
+      true,
+      false,
       false,
       false,
       true,
       false
     ]
   },
-  "hash": "b85916653bd8f8c5093939eef9d5a235b756250d2016514e53628c0e6d98125e"
+  "hash": "d2473099a6d728252b577f90a41e5bb8748ba6f0daebddcdce75ca04e1aed88f"
 }

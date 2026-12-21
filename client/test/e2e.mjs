@@ -3,6 +3,8 @@
 //   BASE_URL=http://127.0.0.1:8080 node test/e2e.mjs
 //   LEGACY='{"appId":...,"alice":...,"bob":...}' ...   (output of legacy-seed.mjs,
 //      run against the old server before upgrading) also checks migration.
+//   X25519='{"appId":...,...}' ...   (output of x25519-seed.mjs) also checks the
+//      post-quantum upgrade.
 //
 // The server's login rate limit must allow a few dozen logins per minute.
 import assert from 'node:assert/strict'
@@ -110,6 +112,64 @@ if (process.env.LEGACY) {
     const app = await bob.getApp(seed.appId)
     assert.equal(app.needsMigration, false)
     assert.equal((await app.list({ type: 'note' })).length, 2)
+  })
+}
+
+// --- X25519-only data moved to post-quantum wraps ------------------------------------
+if (process.env.X25519) {
+  const seed = JSON.parse(process.env.X25519)
+  console.log('X25519-only data (written by sealbase-client 0.5)')
+  // The owner comes back with a saved session: no X-Wing key in it.
+  const storage = new MemoryStorage()
+  storage.setItem('sealbase.session.v1', seed.ownerSession)
+  const owner = client({ storage })
+  await owner.init()
+  let app
+
+  await step('unlocking an old session creates and saves an X-Wing key', async () => {
+    await owner.session.unlock('olga passphrase')
+    const saved = JSON.parse(storage.getItem('sealbase.session.v1'))
+    assert.ok(saved.kemPublicKey && saved.wrappedKemPrivkey)
+    app = await owner.getApp(seed.appId)
+    assert.equal(app.needsKeyUpgrade, true)
+    assert.equal((await app.list({ type: 'reading' })).length, 7)
+  })
+
+  await step('upgradeKeys waits for members without an X-Wing key', async () => {
+    const before = app.dekVersion
+    const res = await app.upgradeKeys()
+    assert.equal(res.upgraded, false)
+    assert.deepEqual(res.waitingFor.sort(), [seed.editor, seed.viewer, seed.invited].sort())
+    assert.equal(app.dekVersion, before)
+  })
+
+  await step('rotating a mixed app still works and keeps it marked for upgrade', async () => {
+    await app.rotateKey()
+    const members = await app.members()
+    assert.deepEqual(members.filter((m) => m.postQuantum).map((m) => m.username), [seed.owner])
+    assert.equal(app.needsKeyUpgrade, true)
+  })
+
+  await step('once everyone signed in, upgradeKeys re-seals every member and the note', async () => {
+    const editor = await login(seed.editor, 'emil passphrase')
+    const viewer = await login(seed.viewer, 'vera passphrase')
+    const invited = await login(seed.invited, 'ivan passphrase')
+    await editor.getApp(seed.appId) // pins its own key in the metadata
+    assert.deepEqual((await invited.pendingShares())[0].note, { name: 'Old wraps' })
+    const res = await app.upgradeKeys()
+    assert.deepEqual(res, { upgraded: true, waitingFor: [] })
+    assert.equal(app.needsKeyUpgrade, false)
+    assert.ok((await app.members()).every((m) => m.postQuantum && !m.keyMismatch))
+    assert.deepEqual((await invited.pendingShares())[0].note, { name: 'Old wraps' })
+    for (const c of [editor, viewer]) assert.equal((await (await c.getApp(seed.appId)).list({ type: 'reading' })).length, 7)
+    assert.equal((await (await invited.acceptShare(seed.appId)).list({ type: 'reading' })).length, 7)
+    assert.deepEqual(await app.upgradeKeys(), { upgraded: false, waitingFor: [] })
+  })
+
+  await step('a passphrase change keeps the X-Wing key', async () => {
+    await owner.session.changePassphrase('olga passphrase', 'olga new passphrase')
+    const again = await login(seed.owner, 'olga new passphrase')
+    assert.equal((await (await again.getApp(seed.appId)).list({ type: 'reading' })).length, 7)
   })
 }
 
@@ -376,6 +436,76 @@ await step('pending invites show the inviter and a sealed note', async () => {
   await gina.c.acceptShare(other.id)
   assert.deepEqual(await gina.c.pendingShares(), [])
   await other.deleteApp()
+})
+
+// --- post-quantum wraps ------------------------------------------------------------------
+await step('new apps and invites are sealed post-quantum', async () => {
+  const pq = await carol.c.createApp('demo', { name: 'PQ' })
+  assert.equal(pq.needsKeyUpgrade, false)
+  await pq.share(dave.username, 'viewer')
+  const wire = await carol.c.api.getApp(pq.id)
+  assert.equal(wire.wrap_version, 2)
+  assert.equal(Buffer.from(wire.wrapped_dek, 'base64').length, 1120 + 24 + 80 + 16)
+  const [p] = await dave.c.pendingShares()
+  assert.deepEqual(p.note, { name: 'PQ' })
+  assert.equal((await dave.c.acceptShare(pq.id)).name, 'PQ')
+  await pq.revoke(dave.id)
+  assert.equal(pq.needsKeyUpgrade, false)
+  await pq.deleteApp()
+})
+
+await step('a post-quantum app refuses a recipient without an X-Wing key', async () => {
+  const pq = await carol.c.createApp('demo', { name: 'PQ' })
+  const real = carol.c.api.userByName.bind(carol.c.api)
+  carol.c.api.userByName = async (n) => ({ ...(await real(n)), kem_public_key: null })
+  await expectStatus(pq.share(erin.username), 409, 'recipient_needs_upgrade')
+  carol.c.api.userByName = real
+  assert.equal((await pq.members()).length, 1)
+  await pq.deleteApp()
+})
+
+await step('substituted or hidden X-Wing keys are refused once pinned', async () => {
+  const pq = await carol.c.createApp('demo', { name: 'PQ' })
+  await pq.share(dave.username, 'editor')
+  const fake = (await carol.c.api.userByName(erin.username)).kem_public_key
+  const real = carol.c.api.listMembers.bind(carol.c.api)
+  for (const [target, key] of [[dave.id, fake], [dave.id, null], [carol.id, fake]]) {
+    carol.c.api.listMembers = async (id) => (await real(id)).map((m) => (m.user_id === target ? { ...m, kem_public_key: key } : m))
+    if (target === dave.id) assert.equal((await pq.members()).find((m) => m.userId === dave.id).keyMismatch, true)
+    await assert.rejects(pq.rotateKey(), /different public key/)
+  }
+  carol.c.api.listMembers = real
+  await pq.rotateKey()
+  await pq.deleteApp()
+})
+
+await step('a wrong own X-Wing public key is detected at login', async () => {
+  const c = client()
+  await c.init()
+  const fake = (await carol.c.api.userByName(erin.username)).kem_public_key
+  const real = c.api.login.bind(c.api)
+  c.api.login = async (b) => ({ ...(await real(b)), kem_public_key: fake })
+  await assert.rejects(c.session.login(carol.username, 'carol passphrase'), /wrong X-Wing public key/)
+})
+
+await step('server: X-Wing key is write-once, wraps are checked, no downgrade', async () => {
+  const own = await carol.c.api.getKemKey()
+  await expectStatus(carol.c.api.setKemKey(own), 409, 'kem_key_exists')
+  await expectStatus(carol.c.api.setKemKey({ kem_public_key: 'AAAA', wrapped_kem_privkey: own.wrapped_kem_privkey }), 400)
+  const pq = await carol.c.createApp('demo', { name: 'PQ' })
+  const wire = await carol.c.api.getApp(pq.id)
+  await expectStatus(carol.c.api.createApp({ app_id: crypto.randomUUID(), slug: 'x', encrypted_metadata: 'AAAA', wrapped_dek: 'AAAA', wrap_version: 2 }), 400)
+  const { rotation_id } = await carol.c.api.beginRotation(pq.id)
+  await expectStatus(
+    carol.c.api.commitRotation(pq.id, rotation_id, {
+      encrypted_metadata: wire.encrypted_metadata,
+      expected_metadata_version: wire.metadata_version,
+      access: [{ user_id: carol.id, wrapped_dek: 'AAAA', wrap_version: 1 }],
+    }),
+    409,
+    'wrap_downgrade',
+  )
+  await pq.deleteApp()
 })
 
 await step('leave and delete', async () => {

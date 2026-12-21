@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        INSERT INTO users\n            (id, username, auth_hash, auth_salt, kdf_salt, kdf_params,\n             wrapped_umk, public_key, wrapped_privkey)\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n        RETURNING id, username, auth_hash, auth_salt, kdf_salt, kdf_params,\n                  wrapped_umk, public_key, wrapped_privkey, created_at\n        ",
+  "query": "\n        INSERT INTO users\n            (id, username, auth_hash, auth_salt, kdf_salt, kdf_params,\n             wrapped_umk, public_key, wrapped_privkey, kem_public_key, wrapped_kem_privkey)\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\n        RETURNING id, username, auth_hash, auth_salt, kdf_salt, kdf_params,\n                  wrapped_umk, public_key, wrapped_privkey,\n               kem_public_key, wrapped_kem_privkey, created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -104,6 +104,28 @@
       },
       {
         "ordinal": 9,
+        "name": "kem_public_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "kem_public_key"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "wrapped_kem_privkey",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "wrapped_kem_privkey"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -124,6 +146,8 @@
         "Jsonb",
         "Bytea",
         "Bytea",
+        "Bytea",
+        "Bytea",
         "Bytea"
       ]
     },
@@ -137,8 +161,10 @@
       false,
       false,
       false,
+      true,
+      true,
       false
     ]
   },
-  "hash": "32f5512e5b054eb6bb882cf5c6cfbe0a574b34a4364f06239103b549f4498241"
+  "hash": "b53510dc0390fdaee5a07be7b9b653f514355308351296a4a26511c50a8bed42"
 }

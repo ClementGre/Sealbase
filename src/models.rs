@@ -1,4 +1,4 @@
-//! Row structs mirroring the schema in migrations/ (0001 + 0002).
+//! Row structs mirroring the schema in migrations/ (0001 to 0004).
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -15,6 +15,9 @@ pub struct User {
     pub wrapped_umk: Vec<u8>,
     pub public_key: Vec<u8>,
     pub wrapped_privkey: Vec<u8>,
+    /// X-Wing key pair (SPEC.md §2.3); both `None` until the client creates it.
+    pub kem_public_key: Option<Vec<u8>>,
+    pub wrapped_kem_privkey: Option<Vec<u8>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -47,6 +50,7 @@ pub struct AppAccess {
     pub app_id: Uuid,
     pub user_id: Uuid,
     pub wrapped_dek: Vec<u8>,
+    pub wrap_version: i16,
     pub role: String,
     pub status: String,
     pub last_edit_at: Option<DateTime<Utc>>,
@@ -64,6 +68,7 @@ pub struct AppWithAccess {
     pub role: String,
     pub status: String,
     pub wrapped_dek: Vec<u8>,
+    pub wrap_version: i16,
     pub last_edit_at: Option<DateTime<Utc>>,
 }
 
@@ -94,10 +99,25 @@ pub struct Member {
     pub username: String,
     pub display_name: Option<String>,
     pub public_key: Vec<u8>,
+    pub kem_public_key: Option<Vec<u8>>,
+    pub wrap_version: i16,
     pub role: String,
     pub status: String,
     pub last_edit_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+/// How `wrapped_dek` and `invite_note` are sealed (SPEC.md §2.3).
+pub mod wrap {
+    /// X25519 sealed box (legacy, not post-quantum).
+    pub const X25519: i16 = 1;
+    /// X-Wing (ML-KEM-768 + X25519) around an X25519 sealed box.
+    pub const HYBRID: i16 = 2;
+
+    /// Default for requests from clients that predate wrap versions.
+    pub fn legacy() -> i16 {
+        X25519
+    }
 }
 
 /// Roles, as stored in `apps_access.role`.

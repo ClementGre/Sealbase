@@ -5,7 +5,8 @@
 //   - Argon2id (crypto_pwhash, ALG_ARGON2ID13) for passphrase stretching
 //   - XChaCha20-Poly1305 (crypto_aead_xchacha20poly1305_ietf), wire format
 //     `nonce(24B) || ciphertext || tag`
-//   - X25519 sealed boxes (crypto_box_seal) for wrapping a DEK to a user
+//   - X25519 sealed boxes (crypto_box_seal), and X-Wing (crypto_kem_xwing) on
+//     top of them, for wrapping a DEK to a user (SPEC.md §2.3)
 //   - BLAKE2b (crypto_generichash) keyed with a per-app secret for blind type
 //     tags and deterministic ids, subkeys via crypto_kdf_derive_from_key
 import sodium from 'libsodium-wrappers-sumo'
@@ -54,6 +55,10 @@ export const AAD = {
   // /auth/register returns, after these blobs must already exist.
   umk: (username: string) => aad([username, 'umk']),
   privkey: (username: string) => aad([username, 'privkey']),
+  kemPrivkey: (username: string) => aad([username, 'kem-privkey']),
+  /** Hybrid (version 2) wraps only: sealed boxes take no AAD. */
+  wrappedDek: (appId: string, userId: string) => aad([appId, userId, 'dek', 'v2']),
+  inviteNote: (appId: string, userId: string) => aad([appId, userId, 'note', 'v2']),
 }
 
 // --- KDF (client-side passphrase stretching, SPEC.md §3/§7) ---------------------
@@ -147,6 +152,77 @@ export function sealBox(recipientPublicKey: Uint8Array, message: Uint8Array): Ui
 
 export function openSealBox(publicKey: Uint8Array, privateKey: Uint8Array, ciphertext: Uint8Array): Uint8Array {
   return sodium.crypto_box_seal_open(ciphertext, publicKey, privateKey)
+}
+
+// --- hybrid post-quantum sealing (SPEC.md §2.3) ----------------------------------------
+// Version 1: X25519 sealed box. Version 2: that same box, encrypted under a
+// key from X-Wing (ML-KEM-768 + X25519). Keeping the inner box means a server
+// that substitutes a user's (newer) X-Wing key gains nothing over version 1.
+
+export type WrapVersion = 1 | 2
+
+export interface KeyPair {
+  publicKey: Uint8Array
+  privateKey: Uint8Array
+}
+
+// Missing from @types/libsodium-wrappers-sumo.
+interface XWing {
+  crypto_kem_xwing_CIPHERTEXTBYTES: number
+  crypto_kem_xwing_PUBLICKEYBYTES: number
+  crypto_kem_xwing_keypair(): KeyPair
+  crypto_kem_xwing_seed_keypair(seed: Uint8Array): KeyPair
+  crypto_kem_xwing_enc(publicKey: Uint8Array): { ciphertext: Uint8Array; sharedSecret: Uint8Array }
+  crypto_kem_xwing_dec(ciphertext: Uint8Array, privateKey: Uint8Array): Uint8Array
+}
+const xwing = () => sodium as unknown as XWing
+
+export function generateKemKeyPair(): KeyPair {
+  const kp = xwing().crypto_kem_xwing_keypair()
+  return { publicKey: kp.publicKey, privateKey: kp.privateKey }
+}
+
+/** An X-Wing private key is a seed: the public key follows from it. */
+export function kemKeyPairFromPrivate(privateKey: Uint8Array): KeyPair {
+  return { publicKey: xwing().crypto_kem_xwing_seed_keypair(privateKey).publicKey, privateKey }
+}
+
+export interface RecipientKeys {
+  publicKey: Uint8Array
+  /** `null` while the user has no X-Wing key: seals with version 1. */
+  kemPublicKey: Uint8Array | null
+}
+
+/** Seals to a user with the best version their keys allow. */
+export function sealTo(to: RecipientKeys, message: Uint8Array, aadBytes: Uint8Array): { blob: Uint8Array; version: WrapVersion } {
+  const inner = sealBox(to.publicKey, message)
+  if (!to.kemPublicKey) return { blob: inner, version: 1 }
+  const { ciphertext, sharedSecret } = xwing().crypto_kem_xwing_enc(to.kemPublicKey)
+  const body = encryptBytes(sharedSecret, inner, aadBytes)
+  sodium.memzero(sharedSecret)
+  const blob = new Uint8Array(ciphertext.length + body.length)
+  blob.set(ciphertext, 0)
+  blob.set(body, ciphertext.length)
+  return { blob, version: 2 }
+}
+
+export function openSealed(
+  own: { x25519: KeyPair; kem: KeyPair | null },
+  version: WrapVersion,
+  blob: Uint8Array,
+  aadBytes: Uint8Array,
+): Uint8Array {
+  let inner = blob
+  if (version === 2) {
+    if (!own.kem) throw new Error('this session has no X-Wing key loaded')
+    const n = xwing().crypto_kem_xwing_CIPHERTEXTBYTES
+    const sharedSecret = xwing().crypto_kem_xwing_dec(blob.slice(0, n), own.kem.privateKey)
+    inner = decryptBytes(sharedSecret, blob.slice(n), aadBytes)
+    sodium.memzero(sharedSecret)
+  } else if (version !== 1) {
+    throw new Error(`unsupported wrap version ${String(version)}; update sealbase-client`)
+  }
+  return openSealBox(own.x25519.publicKey, own.x25519.privateKey, inner)
 }
 
 // --- per-app secret: blind type tags + deterministic ids -----------------------------

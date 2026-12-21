@@ -8,6 +8,7 @@ use crate::crypto;
 use crate::error::{AppError, AppResult};
 use crate::models::User;
 use crate::repository::{sessions, users};
+use crate::service::users::check_kem_key;
 
 pub struct LoginResult {
     pub access_token: String,
@@ -17,6 +18,8 @@ pub struct LoginResult {
     pub wrapped_umk: Vec<u8>,
     pub wrapped_privkey: Vec<u8>,
     pub public_key: Vec<u8>,
+    pub kem_public_key: Option<Vec<u8>>,
+    pub wrapped_kem_privkey: Option<Vec<u8>>,
 }
 
 pub struct RefreshResult {
@@ -33,7 +36,18 @@ pub async fn register(
     wrapped_umk: &[u8],
     public_key: &[u8],
     wrapped_privkey: &[u8],
+    kem_public_key: Option<&[u8]>,
+    wrapped_kem_privkey: Option<&[u8]>,
 ) -> AppResult<User> {
+    match (kem_public_key, wrapped_kem_privkey) {
+        (Some(public), Some(private)) => check_kem_key(public, private)?,
+        (None, None) => {}
+        _ => {
+            return Err(AppError::BadRequest(
+                "kem_public_key and wrapped_kem_privkey must be sent together".into(),
+            ));
+        }
+    }
     if users::find_by_username(pool, username).await?.is_some() {
         return Err(AppError::conflict("username_taken", "username already taken"));
     }
@@ -54,6 +68,8 @@ pub async fn register(
         wrapped_umk,
         public_key,
         wrapped_privkey,
+        kem_public_key,
+        wrapped_kem_privkey,
     )
     .await?;
     Ok(user)
@@ -86,6 +102,8 @@ pub async fn login(pool: &PgPool, config: &Config, username: &str, auth_key: &[u
         wrapped_umk: user.wrapped_umk,
         wrapped_privkey: user.wrapped_privkey,
         public_key: user.public_key,
+        kem_public_key: user.kem_public_key,
+        wrapped_kem_privkey: user.wrapped_kem_privkey,
     })
 }
 
